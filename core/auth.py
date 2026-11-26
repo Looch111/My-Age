@@ -271,7 +271,10 @@ class TelethonInteractiveLogin:
             return False, f"Telegram rate limit: wait {e.seconds}s before requesting another code."
         except Exception as e:
             await self.cleanup()
-            return False, str(e)
+            err_msg = str(e).strip()
+            if not err_msg:
+                err_msg = f"{type(e).__name__} (no details) — check API ID/Hash and network connection."
+            return False, err_msg
 
     async def submit_code(self, raw_code: str) -> Tuple[str, Dict[str, Any]]:
         """

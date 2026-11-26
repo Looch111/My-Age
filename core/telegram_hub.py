@@ -930,9 +930,16 @@ class TelegramHub:
             )
             ok, info = await login.start(text)
             if not ok:
+                # Reset state so user isn't stuck in a dead input loop
+                self.user_state = "waiting_telethon_phone"
+                err_text = html.escape(info) if info else "Unknown error — check your API ID/Hash and try again."
                 await self._send_prompt(
-                    f"❌ <b>Could not send code:</b> {html.escape(info)}\n\n"
-                    "Send phone number again (e.g. <code>+2348012345678</code>) or /cancel:"
+                    f"❌ <b>Could not send login code:</b>\n<code>{err_text}</code>\n\n"
+                    "Common causes:\n"
+                    "• Wrong API ID or API Hash (re-check at my.telegram.org)\n"
+                    "• Telethon not installed — run <code>pip install -r requirements.txt</code>\n"
+                    "• Phone number format wrong — use <code>+COUNTRYCODE...</code>\n\n"
+                    "Send your phone number again or /cancel:"
                 )
                 return
 
