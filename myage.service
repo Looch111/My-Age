@@ -1,0 +1,16 @@
+[Unit]
+Description=My Age Telegram Mini App Automation Service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/myage
+ExecStart=/usr/bin/python3 /opt/myage/main.py --daemon
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
+

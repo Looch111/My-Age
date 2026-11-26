@@ -1,0 +1,13 @@
+services:
+  myage-bot:
+    build: .
+    container_name: myage-automation
+    restart: unless-stopped
+    volumes:
+      - ./config.json:/app/config.json
+      - ./logs:/app/logs
+      - ./sessions:/app/sessions
+    environment:
+      - PYTHONUNBUFFERED=1
+      - TZ=UTC
+
