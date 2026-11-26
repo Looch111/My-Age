@@ -935,13 +935,25 @@ class TelegramHub:
 
             self.pending_telethon_login = login
             self.user_state = "waiting_telethon_code"
+
+            # Build delivery-specific instructions from info returned by start()
+            delivery = info  # "app" | "sms" | "call"
+            if delivery == "sms":
+                where = "📲 Check your <b>SMS messages</b> for a code from Telegram."
+            elif delivery == "call":
+                where = "📞 Telegram will <b>call you</b> and read out the code."
+            else:  # "app" — most common when Telegram is already installed on that phone
+                where = (
+                    "📱 Open <b>Telegram</b> on your phone → tap the chat from <b>Telegram</b>.\n"
+                    "<i>No message? Check <b>Saved Messages</b>, or look on another device logged into that number.</i>"
+                )
+
             await self._send_prompt(
                 "🔐 <b>Enter Telegram Login Code</b>\n\n"
-                "📱 Check your <b>Telegram app</b> (not SMS) for a message from <b>Telegram</b> with a 5-digit code.\n"
-                "<i>If the account isn't active on another device, check SMS instead.</i>\n\n"
-                "⚠️ <b>Type it WITH SPACES</b> (e.g. <code>1 2 3 4 5</code>) — "
-                "Telegram kills codes sent as plain digits!\n\n"
-                "<i>(Your message will be auto-deleted. Send /cancel to abort)</i>"
+                f"{where}\n\n"
+                "⚠️ Type it <b>WITH SPACES</b> (e.g. <code>1 2 3 4 5</code>)\n"
+                "<i>Telegram cancels codes sent as plain digits — always add spaces!</i>\n\n"
+                "<i>(Your reply is auto-deleted. Send /cancel to abort)</i>"
             )
             return
 

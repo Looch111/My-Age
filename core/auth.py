@@ -265,15 +265,26 @@ class TelethonInteractiveLogin:
             await self.client.connect()
             sent = await self.client.send_code_request(self.phone)
             self.phone_code_hash = sent.phone_code_hash
-            return True, "Code requested"
+
+            # Detect delivery method so we can show the right message to the user
+            sent_type = type(sent.type).__name__ if sent.type else ""
+            if "App" in sent_type:
+                delivery = "app"
+            elif "Sms" in sent_type or "SMS" in sent_type:
+                delivery = "sms"
+            elif "Call" in sent_type:
+                delivery = "call"
+            else:
+                delivery = "app"
+
+            log.info(f"send_code_request OK for {clean_phone}. delivery={delivery} (type={sent_type})")
+            return True, delivery
         except FloodWaitError as e:
             await self.cleanup()
             return False, f"Telegram rate limit: wait {e.seconds}s before requesting another code."
         except Exception as e:
             await self.cleanup()
-            err_msg = str(e).strip()
-            if not err_msg:
-                err_msg = f"{type(e).__name__} (no details) — check API ID/Hash and network connection."
+            err_msg = str(e).strip() or f"{type(e).__name__} — check API ID/Hash and network."
             return False, err_msg
 
     async def submit_code(self, raw_code: str) -> Tuple[str, Dict[str, Any]]:
