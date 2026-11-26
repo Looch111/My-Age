@@ -255,10 +255,8 @@ class TelegramHub:
         )
 
         lines = [
-            "╭────────────────────────────────────────╮",
-            "│        ⚡ <b>MY AGE AUTOMATION HUB</b>         │",
-            f"│  {status_icon} ({total_accs} Account{'s' if total_accs != 1 else ''})",
-            "╰────────────────────────────────────────╯\n",
+            f"⚡ <b>MY AGE AUTOMATION HUB</b>",
+            f"{status_icon} · {total_accs} Account{'s' if total_accs != 1 else ''}\n",
         ]
 
         if not accounts:
@@ -352,9 +350,7 @@ class TelegramHub:
     def render_add_account_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
         has_api = has_telethon_api_creds(config)
         lines = [
-            "╭────────────────────────────────────────╮",
-            "│          ➕ <b>ADD ACCOUNT</b>               │",
-            "╰────────────────────────────────────────╯\n",
+            "➕ <b>ADD ACCOUNT</b>\n",
             "Choose how to connect an account:\n",
             "• <b>📱 Login via Phone (Telethon)</b>\n"
             "  <i>Logs in via OTP inside chat, auto-extracts initData, auto-refreshes tokens every 24h, and auto-joins channels.</i>\n",
@@ -381,10 +377,8 @@ class TelegramHub:
         linked = account_has_telethon_session(acc)
 
         lines = [
-            "╭────────────────────────────────────────╮",
-            "│        ⚙️ <b>AUTOMATION SETTINGS</b>          │",
-            f"│  👤 {acc_name}",
-            "╰────────────────────────────────────────╯\n",
+            f"⚙️ <b>AUTOMATION SETTINGS</b>",
+            f"👤 {acc_name}\n",
             f"<b>Telethon Auto-Refresh:</b> {'✅ Linked' if linked else '⚠️ Not linked yet'}\n",
             "Tap any option below to toggle it on/off:\n",
         ]
@@ -435,10 +429,8 @@ class TelegramHub:
         proxy = acc.get("proxy")
 
         lines = [
-            "╭────────────────────────────────────────╮",
-            "│         🌐 <b>PROXY MANAGEMENT</b>              │",
-            f"│  👤 {acc_name}",
-            "╰────────────────────────────────────────╯\n",
+            f"🌐 <b>PROXY MANAGEMENT</b>",
+            f"👤 {acc_name}\n",
         ]
         if proxy:
             lines.append(f"<b>Current Proxy:</b>\n<code>{html.escape(str(proxy))}</code>\n")
@@ -480,9 +472,7 @@ class TelegramHub:
     def render_logs_view(self) -> tuple[str, List[List[Dict[str, str]]]]:
         log_file = "logs/myage.log"
         lines = [
-            "╭────────────────────────────────────────╮",
-            "│          📜 <b>RECENT ACTIVITY LOGS</b>         │",
-            "╰────────────────────────────────────────╯\n",
+            "📜 <b>RECENT ACTIVITY LOGS</b>\n",
         ]
 
         if os.path.exists(log_file):
@@ -947,10 +937,11 @@ class TelegramHub:
             self.user_state = "waiting_telethon_code"
             await self._send_prompt(
                 "🔐 <b>Enter Telegram Login Code</b>\n\n"
-                "Check your Telegram app / SMS for the 5-digit code.\n\n"
-                "⚠️ <b>IMPORTANT:</b> Type it <b>WITH SPACES</b> (e.g. <code>1 2 3 4 5</code>) — "
-                "Telegram immediately kills codes pasted verbatim as plain digits!\n\n"
-                "<i>(Your message will be auto-deleted immediately. Send /cancel to abort)</i>"
+                "📱 Check your <b>Telegram app</b> (not SMS) for a message from <b>Telegram</b> with a 5-digit code.\n"
+                "<i>If the account isn't active on another device, check SMS instead.</i>\n\n"
+                "⚠️ <b>Type it WITH SPACES</b> (e.g. <code>1 2 3 4 5</code>) — "
+                "Telegram kills codes sent as plain digits!\n\n"
+                "<i>(Your message will be auto-deleted. Send /cancel to abort)</i>"
             )
             return
 
