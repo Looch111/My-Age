@@ -5,6 +5,7 @@ import random
 from typing import Any, Dict, Optional
 import httpx
 from core.logger import log
+from core.utils import extract_tg_user_id
 
 
 class MyAgeAPIError(Exception):
@@ -57,12 +58,22 @@ class MyAgeClient:
     def _deterministic_agent(cls, seed: str) -> str:
         """
         Picks a user-agent that is **stable for the lifetime of an account** but
-        different from other accounts. Uses a SHA-256 hash of the account's unique
-        init_data token (specifically its auth_date + user-id fragment) as the seed
-        so the same account always gets the same agent, even after restarts.
+        different from other accounts. Prefers the invariant numeric Telegram user ID
+        when present in init_data so the fingerprint never changes on 24h refreshes.
         """
-        h = int(hashlib.sha256(seed.encode("utf-8", errors="replace")).hexdigest(), 16)
+        uid = extract_tg_user_id(seed)
+        stable_key = f"tg_uid:{uid}" if uid is not None else seed
+        h = int(hashlib.sha256(stable_key.encode("utf-8", errors="replace")).hexdigest(), 16)
         return cls.AGENT_POOL[h % len(cls.AGENT_POOL)]
+
+    @staticmethod
+    def _normalize_proxy_url(proxy: Optional[str]) -> Optional[str]:
+        if not proxy:
+            return None
+        cleaned = proxy.strip()
+        if cleaned.lower().startswith("socks5h://"):
+            return "socks5://" + cleaned[len("socks5h://"):]
+        return cleaned
 
     def __init__(
         self,
@@ -78,9 +89,9 @@ class MyAgeClient:
             self.init_data = self.init_data[4:].strip()
 
         self.platform = platform
-        self.proxy = proxy
+        self.proxy = self._normalize_proxy_url(proxy)
         # Explicit override wins (e.g. saved per-account user_agent in config.json);
-        # otherwise derive a stable deterministic agent from the account's init_data.
+        # otherwise derive a stable deterministic agent from the account's user ID / init_data.
         self.user_agent = user_agent or self._deterministic_agent(self.init_data or str(random.random()))
         self.timeout = timeout
         self.max_retries = max_retries
@@ -135,7 +146,6 @@ class MyAgeClient:
         if not path.startswith("/"):
             path = "/" + path
 
-        client = await self.get_client()
         max_attempts = retries if retries is not None else self.max_retries
 
         headers = {
@@ -149,6 +159,7 @@ class MyAgeClient:
 
         for attempt in range(1, max_attempts + 1):
             try:
+                client = await self.get_client()
                 resp = await client.request(
                     method=method.upper(),
                     url=path,
@@ -180,7 +191,10 @@ class MyAgeClient:
 
                 return data
 
-            except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.NetworkError) as e:
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                # Reset connection pool on transport/HTTP2 protocol errors before retry
+                if isinstance(e, httpx.TransportError):
+                    await self.close()
                 if attempt < max_attempts:
                     wait = (attempt * 2) + random.uniform(1.0, 2.0)
                     log.warning(f"Network error on {path} ({e.__class__.__name__}). Retrying in {wait:.1f}s...")
@@ -189,6 +203,8 @@ class MyAgeClient:
                     raise MyAgeAPIError(f"Network error on {path} after {max_attempts} attempts: {e}")
             except MyAgeAPIError:
                 raise
+            except (ImportError, ValueError) as e:
+                raise MyAgeAPIError(f"Client configuration error on {path}: {e}")
             except Exception as e:
                 raise MyAgeAPIError(f"Unexpected error making request to {path}: {e}")
 

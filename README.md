@@ -28,14 +28,19 @@ The bot automates every daily interaction available in the My Age Telegram Mini 
 My_Age/
 ├── core/
 │   ├── api.py           # Typed wrapper for all My Age API endpoints
-│   ├── auth.py          # Telethon auto-login & initData extractor
-│   ├── client.py        # HTTP client with retries, jitter, and idempotency
-│   ├── logger.py        # Rich terminal & file logging
-│   └── notifier.py      # Telegram Bot notifications
+│   ├── client.py        # HTTP/2 client with stable fingerprints, retries & idempotency
+│   ├── logger.py        # Rich terminal & rotating file logging
+│   ├── notifier.py      # Optional Telegram Bot notifications
+│   ├── telegram_hub.py  # Single-message "Living Bubble" Telegram dashboard
+│   └── utils.py         # Atomic JSON, proxy pool & initData helpers
 ├── bot.py               # Account worker & task orchestrator
 ├── main.py              # CLI entry point (single-run & 24/7 daemon)
-├── config.json          # Main configuration file
-├── config.example.json  # Configuration template
+├── .env                 # Secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (gitignored)
+├── .env.example         # Environment template
+├── proxies.txt          # Proxy pool (IP:PORT:USER:PASS or socks5://, gitignored)
+├── proxies.example.txt  # Proxy pool template
+├── config.json          # Accounts, proxies & per-account settings (gitignored)
+├── config.example.json  # Accounts config template
 ├── Dockerfile           # Docker container build definition
 ├── docker-compose.yml   # 1-click Docker orchestration
 ├── myage.service        # Systemd service unit file for Linux VPS
@@ -48,21 +53,22 @@ My_Age/
 
 ### 1. Install Requirements
 ```bash
-python3 -m pip install -r requirements.txt
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Configure `config.json`
-Copy `config.example.json` to `config.json` (if not already done) and open it:
+### 2. Configure `.env` and `config.json`
+Secrets (`bot_token`, `chat_id`) live in `.env`, while `config.json` stores only your accounts:
 ```bash
+cp .env.example .env
 cp config.example.json config.json
-nano config.json
+nano .env
 ```
 
 ---
 
 ## 🔑 How to Get Your `init_data` (30 Seconds)
 
-### Method 1: Web Browser / Telegram Web (Easiest)
 1. Open [Telegram Web](https://web.telegram.org/) (either WebK or WebA) in your browser (Chrome, Brave, Edge, Firefox).
 2. Open the **@MyAgeApp** bot and launch the Mini App.
 3. Press **F12** on your keyboard (or right-click anywhere and select **Inspect**) to open Developer Tools.
@@ -70,128 +76,57 @@ nano config.json
 5. In the Mini App, tap any button (like Home, Vault, or Tasks).
 6. Click on any network request (e.g., `session`, `daily`, or `vault`).
 7. In the **Headers** tab, scroll to **Request Headers** and locate `authorization`.
-8. Copy the query string starting with `query_id=...` (or `user=...`).
-9. Paste it into `config.json` under `"init_data"`.
-
-### Method 2: Fully Automated Hands-Free Refresh (Telethon)
-If you don't want to extract `init_data` manually:
-1. Get your Telegram `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org).
-2. In `config.json`, fill in the `telethon` section:
-   ```json
-   "telethon": {
-     "api_id": 12345678,
-     "api_hash": "abcdef0123456789...",
-     "phone": "+1234567890",
-     "session_file": "sessions/myage"
-   }
-   ```
-3. The bot will automatically request fresh `init_data` directly from Telegram whenever needed!
+8. Copy the query string after `tma ` starting with `query_id=...` or `user=...` (or copy the `#tgWebAppData=...` URL).
+9. Tap **➕ Add / Update Account** in your Telegram Hub bot and paste it!
 
 ---
 
 ## 📱 Telegram "Living Bubble" Interactive Hub
 
-Instead of cluttering your chat with constant new messages, the entire automation suite is controlled through **one single pinned interactive message bubble** in your private Telegram chat.
+Instead of cluttering your chat with constant new messages, the entire automation suite is controlled through **one single interactive message bubble** in your private Telegram chat.
 
 ```text
-╭────────────────────────────────────────╮
-│        ⚡ MY AGE AUTOMATION HUB         │
-│  🟢 24/7 Active (1 Account)            │
-╰────────────────────────────────────────╯
+⚡ MY AGE AUTOMATION HUB
+🟢 24/7 Active · 1 Account
 
-👤 Kadiri Emmanuel (Main)
-├ 💰 Balance: 6,050 AGE (+4,050 today)
+👤 Kadiri Emmanuel
+├ 💰 Balance: 6,050 AGE
 ├ 📅 Daily Streak: Day 1/7 (Claimed ✅)
 ├ 🏦 Vault Drip: Accumulating...
 ├ ⏳ Hourglass Codes: 4/10 Redeemed
 ├ 🎰 Spins: 1 completed
-└ ⚔️ Boss Status: Event Ended
+├ ⚔️ Boss Status: Event Ended
+└ 🌐 Network: 🌐 192.168.1.10:8080
 
 ⏱ Next auto run: 03h 48m
 🔄 Last synced: 04:55:12 UTC
 
-[ 🔄 Run Now ]         [ ⚙️ Settings ]
-[ ➕ Add Account ]     [ 📜 Live Logs ]
-[ ⏸️ Pause Daemon ]    [ 🔄 Refresh ]
+[ 🔄 Run Now ]
+[ ⚙️ Settings ]
+[ ➕ Add / Update Account ]     [ 📜 Live Logs ]
+[ ⏸️ Pause Daemon ]             [ 🔄 Refresh ]
 ```
 
 ### Interactive Buttons (All update in-place):
 * **`[ 🔄 Run Now ]`**: Immediately triggers a routine cycle for the selected account and updates balances live.
-* **`[ 🔑 Setup Telethon API ]`**: Appears only if Telethon `api_id` / `api_hash` are not configured yet — once set (via bot or `config.json`), this button **auto-hides**.
-* **`[ ➕ Add Account ]`**: Opens onboarding in chat — choose **📱 Login via Phone (Telethon)** (OTP + 2FA inside chat for auto-refresh & auto-join channels) or **📋 Paste `initData`**.
-* **`[ ⚙️ Settings ]`**: Per-account feature toggles, **`🌐 Proxy`** management (`socks5://` / `http://`), **`🔗 Link Telethon`** (auto-hides once linked), and **`🗑️ Remove Account`**.
+* **`[ ➕ Add / Update Account ]`**: Paste your `initData` or WebApp URL in chat; the bot verifies it, auto-assigns an unused proxy from `proxies.txt` for new accounts, updates existing accounts in-place when refreshing expired `initData`, and deletes your message to keep chat clean.
+* **`[ ⚙️ Settings ]`**: Per-account feature toggles, **`🌐 Proxy`** management (`Auto-Pick From Pool`, `Add Pool Proxies`, `Set Custom Proxy`, `Remove Proxy` — supporting `IP:PORT:USER:PASS` & `socks5://`/`http://`), and **`🗑️ Remove Account`**.
 * **`[ 📜 Live Logs ]`**: Displays the last 8 clean activity lines directly inside the bubble.
 * **`[ ⏸️ Pause / ▶️ Resume ]`**: Instantly pauses or resumes the 24/7 background scheduler.
 
 ---
 
-### Minimal Zero-Touch Hosting Flow:
+### Minimal Hosting Flow:
 1. Open Telegram and message **[@BotFather](https://t.me/BotFather)** (`/newbot`) to get your **`bot_token`**.
 2. Message **[@userinfobot](https://t.me/userinfobot)** to get your **`chat_id`**.
-3. Put just those two values in [`config.json`](file:///home/kadiri-emmanuel/My_Age/config.json) (accounts can start empty `[]`):
-   ```json
-   {
-     "telethon": {
-       "api_id": null,
-       "api_hash": null
-     },
-     "accounts": [],
-     "intervals": {
-       "routine_check_interval_seconds": 14400,
-       "vault_boss_check_interval_seconds": 1800
-     },
-     "telegram_notifications": {
-       "bot_token": "789123456:AAF...",
-       "chat_id": "8855578561"
-     }
-   }
+3. Put those in **`.env`** (`config.json` only holds accounts and can start empty):
+   ```dotenv
+   TELEGRAM_BOT_TOKEN=789123456:AAF...
+   TELEGRAM_CHAT_ID=8855578561
    ```
-4. Host and start the daemon (`python3 main.py --daemon` or `docker compose up -d --build`).
-5. Open your bot in Telegram, send `/start`, and set up Telethon API keys, add accounts via phone login or `initData`, set proxies, and control everything from chat!
-
-> **Note on Telegram OTP codes inside chat:** When logging in via phone inside the bot, always send the login code **with spaces or dashes** (e.g. `1 2 3 4 5`). Telegram immediately revokes login codes pasted verbatim as plain digits in chat.
-
----
-
-
-```json
-{
-  "accounts": [
-    {
-      "name": "Main Account",
-      "enabled": true,
-      "init_data": "query_id=AAH...&user=%7B%22id%22%3A...%7D&auth_date=...&hash=...",
-      "platform": "tdesktop",
-      "proxy": null,
-      "settings": {
-        "auto_daily": true,
-        "auto_vault": true,
-        "auto_spin": true,
-        "auto_mystery": true,
-        "auto_hunt_codes": true,
-        "auto_boss": true,
-        "auto_tasks": true,
-        "auto_achievements": true,
-        "auto_votes": true,
-        "auto_story": true,
-        "boss_min_charges": 10
-      }
-    }
-  ],
-  "intervals": {
-    "routine_check_interval_seconds": 14400,
-    "vault_boss_check_interval_seconds": 1800
-  },
-  "telegram_notifications": {
-    "bot_token": "123456789:ABCdef...",
-    "chat_id": "987654321"
-  }
-}
-```
-
-* **`proxy`**: If using a proxy, format as: `"http://user:pass@host:port"` or `"socks5://host:port"`.
-* **`routine_check_interval_seconds`**: Time between full routine rounds (default: `14400` = 4 hours).
-* **`telegram_notifications`**: Optional Telegram Bot token and your Chat ID to receive daily status cards.
+4. (Optional) Put proxies one per line in **`proxies.txt`** (`IP:PORT:USER:PASS` or `socks5://...`).
+5. Start the daemon (`.venv/bin/python main.py --daemon` or `docker compose up -d --build`).
+6. Open your bot in Telegram, send `/start`, tap **➕ Add / Update Account**, and paste your `initData`!
 
 ---
 
@@ -200,12 +135,12 @@ Instead of cluttering your chat with constant new messages, the entire automatio
 ### Run Once (Test Mode)
 To run a single round right now and see the output:
 ```bash
-python3 main.py --once
+.venv/bin/python main.py --once
 ```
 
 ### Run 24/7 in Background
 ```bash
-python3 main.py --daemon
+.venv/bin/python main.py --daemon
 ```
 
 ---
@@ -217,7 +152,7 @@ python3 main.py --daemon
    ```bash
    docker --version
    ```
-2. Put your `config.json` in place.
+2. Create `config.json` first (`cp config.example.json config.json`) so Docker does not mount an empty directory.
 3. Launch the container in detached mode:
    ```bash
    docker compose up -d --build
@@ -232,11 +167,8 @@ python3 main.py --daemon
    ```
 
 ### Option B: Using Systemd (Linux Service)
-1. Copy the project folder to `/opt/myage`:
-   ```bash
-   sudo cp -r /home/kadiri-emmanuel/My_Age /opt/myage
-   ```
-2. Copy the service unit file:
+1. Copy the project folder to `/opt/myage` and install dependencies into `/opt/myage/.venv`.
+2. Update `ExecStart` in `myage.service` if using `.venv/bin/python`, then copy the unit file:
    ```bash
    sudo cp /opt/myage/myage.service /etc/systemd/system/
    ```
@@ -251,5 +183,3 @@ python3 main.py --daemon
    sudo systemctl status myage
    journalctl -u myage -f
    ```
-
-# My-Age

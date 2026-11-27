@@ -1,0 +1,6 @@
+# Paste proxies one per line. Supported formats:
+# IP:PORT:USER:PASS
+# IP:PORT
+# socks5://USER:PASS@IP:PORT
+# http://USER:PASS@IP:PORT
+

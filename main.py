@@ -2,6 +2,7 @@ import asyncio
 import argparse
 import json
 import os
+import signal
 import sys
 import time
 import random
@@ -9,16 +10,35 @@ from typing import Dict, Any, List, Optional
 from core.logger import log
 from core.notifier import TelegramNotifier
 from core.telegram_hub import TelegramHub
+from core.utils import (
+    atomic_write_json,
+    load_env_file,
+    resolve_bot_creds,
+    resolve_routine_interval,
+)
 from bot import AccountWorker
 
 
 CONFIG_FILE = "config.json"
 
 
+def _default_config() -> Dict[str, Any]:
+    return {
+        "accounts": [],
+        "intervals": {
+            "routine_check_interval_seconds": 14400,
+            "vault_boss_check_interval_seconds": 1800,
+        },
+    }
+
+
 def load_config() -> Dict[str, Any]:
+    load_env_file()
     if not os.path.exists(CONFIG_FILE):
-        log.error(f"Configuration file '{CONFIG_FILE}' not found! Please copy config.example.json to config.json.")
-        sys.exit(1)
+        cfg = _default_config()
+        atomic_write_json(CONFIG_FILE, cfg)
+        log.info(f"Created clean '{CONFIG_FILE}' for accounts (secrets loaded from .env).")
+        return cfg
 
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -34,14 +54,15 @@ async def run_single_round(
     full_config: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Executes one cycle across all configured accounts with jitter between accounts.
+    Executes one cycle across all enabled accounts with jitter between accounts.
     """
-    results = []
-    for i, acc in enumerate(accounts):
+    enabled_accounts = [a for a in accounts if a.get("enabled", True)]
+    for acc in accounts:
         if not acc.get("enabled", True):
             log.info(f"Skipping disabled account: {acc.get('name', 'Account')}")
-            continue
 
+    results = []
+    for i, acc in enumerate(enabled_accounts):
         worker = AccountWorker(acc, notifier=notifier, full_config=full_config, config_file=CONFIG_FILE)
         try:
             res = await worker.run_cycle()
@@ -52,7 +73,7 @@ async def run_single_round(
             await worker.close()
 
         # Add delay between different accounts if multi-account
-        if i < len(accounts) - 1:
+        if i < len(enabled_accounts) - 1:
             delay = random.uniform(5.0, 15.0)
             log.info(f"Waiting {delay:.1f}s before processing next account...")
             await asyncio.sleep(delay)
@@ -64,15 +85,19 @@ async def run_daemon(config: Dict[str, Any]):
     """
     Continuous background loop with integrated Telegram Living Bubble Hub.
     """
-    intervals = config.get("intervals", {})
-    routine_interval = intervals.get("routine_check_interval_seconds", 14400)
-
-    notifier_cfg = config.get("telegram_notifications", {})
-    bot_token = notifier_cfg.get("bot_token")
-    chat_id = notifier_cfg.get("chat_id")
+    routine_interval = resolve_routine_interval(config)
+    bot_token, chat_id = resolve_bot_creds(config)
 
     hub: Optional[TelegramHub] = None
     poller_task: Optional[asyncio.Task] = None
+    stop_event = asyncio.Event()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
 
     if bot_token and chat_id:
         log.info("📱 Launching Telegram Living Bubble Hub...")
@@ -85,13 +110,14 @@ async def run_daemon(config: Dict[str, Any]):
 
     empty_logged = False
     try:
-        while True:
+        while not stop_event.is_set():
             # Check if user paused daemon or triggered a manual run via Telegram button
             if hub and (hub.daemon_paused or hub.is_running_cycle):
                 await asyncio.sleep(5)
                 continue
 
             current_cfg = load_config()
+            routine_interval = resolve_routine_interval(current_cfg)
             accounts = current_cfg.get("accounts", [])
 
             if not accounts:
@@ -128,10 +154,10 @@ async def run_daemon(config: Dict[str, Any]):
 
             hours = sleep_time / 3600
             log.info(f"💤 All accounts processed. Sleeping for {hours:.2f} hours until next round...")
-            
-            # Sleep in 5-second intervals to respond quickly if paused or canceled
+
+            # Sleep in 5-second intervals to respond quickly if paused or stopped
             sleep_end = time.time() + sleep_time
-            while time.time() < sleep_end:
+            while time.time() < sleep_end and not stop_event.is_set():
                 if hub and hub.daemon_paused:
                     break
                 await asyncio.sleep(min(5, max(1, sleep_end - time.time())))
@@ -141,6 +167,10 @@ async def run_daemon(config: Dict[str, Any]):
     finally:
         if poller_task and not poller_task.done():
             poller_task.cancel()
+            try:
+                await poller_task
+            except asyncio.CancelledError:
+                pass
         if hub:
             await hub.close()
 

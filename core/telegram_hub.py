@@ -3,61 +3,29 @@ import html
 import json
 import os
 import time
-import urllib.parse
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
 
-from core.auth import (
-    HAS_TELETHON,
-    TelethonInteractiveLogin,
-    account_has_telethon_session,
-    has_telethon_api_creds,
-    resolve_telethon_app_creds,
-)
 from core.logger import log
-
-
-def _extract_tg_user_id_from_init_data(init_data: str) -> Optional[int]:
-    """Extracts Telegram numeric user id from an initData query string if present."""
-    try:
-        params = urllib.parse.parse_qs(init_data)
-        user_raw = params.get("user", [None])[0]
-        if user_raw:
-            user_obj = json.loads(user_raw)
-            uid = user_obj.get("id")
-            return int(uid) if uid is not None else None
-    except Exception:
-        pass
-    return None
-
-
-def _default_account_settings() -> Dict[str, Any]:
-    return {
-        "auto_daily": True,
-        "auto_vault": True,
-        "auto_spin": True,
-        "auto_mystery": True,
-        "auto_hunt_codes": True,
-        "auto_boss": True,
-        "auto_tasks": True,
-        "auto_achievements": True,
-        "auto_votes": True,
-        "auto_story": True,
-        "boss_min_charges": 10,
-        "auto_tower": False,
-        "tower_stake": 1000,
-        "tower_target_floor": 1,
-        "tower_mode": "normal",
-    }
+from core.utils import (
+    append_proxies_to_pool,
+    atomic_write_json,
+    extract_init_data_from_url,
+    extract_tg_user_id,
+    load_proxy_pool,
+    normalize_proxy_url,
+    pick_unused_proxy,
+    upsert_account_record,
+)
 
 
 class TelegramHub:
     """
-    Manages the single "living dashboard bubble" in Telegram chat.
-    Handles full setup (Telethon API keys, phone/OTP/2FA login, initData onboarding,
-    proxies, per-account toggles, manual runs, and live logs) inside one pinned bubble.
+    Manages the single "living dashboard bubble" in Telegram chat (no pinning, edits in-place).
+    Handles initData onboarding/refresh, proxies & pool management, per-account toggles,
+    manual runs, and live logs inside one bubble.
     """
 
     STATE_FILE = "sessions/hub_state.json"
@@ -69,18 +37,13 @@ class TelegramHub:
         self.bot_orchestrator = bot_orchestrator
         self.base_url = f"https://api.telegram.org/bot{self.bot_token}"
         self._client: Optional[httpx.AsyncClient] = None
+        self._dashboard_lock = asyncio.Lock()
 
         self.dashboard_message_id: Optional[int] = None
-        self.active_view: str = "main"  # main | settings | logs | proxy | add_account | confirm_delete
+        self.active_view: str = "main"  # main | settings | logs | proxy | confirm_delete
         self.selected_account_idx: int = 0
         self.user_state: Optional[str] = None
         self.temp_prompt_id: Optional[int] = None
-
-        # Pending multi-step onboarding state
-        self._pending_api_id: Optional[int] = None
-        self._post_telethon_action: Optional[str] = None  # None | "add_phone" | "link_account"
-        self._pending_link_account_idx: Optional[int] = None
-        self.pending_telethon_login: Optional[TelethonInteractiveLogin] = None
 
         self.is_running_cycle: bool = False
         self.daemon_paused: bool = False
@@ -95,9 +58,6 @@ class TelegramHub:
         return self._client
 
     async def close(self):
-        if self.pending_telethon_login:
-            await self.pending_telethon_login.cleanup()
-            self.pending_telethon_login = None
         if self._client and not self._client.is_closed:
             await self._client.aclose()
             self._client = None
@@ -109,7 +69,7 @@ class TelegramHub:
                     data = json.load(f)
                     self.dashboard_message_id = data.get("dashboard_message_id")
                     self.active_view = data.get("active_view", "main")
-                    if self.active_view == "confirm_delete":
+                    if self.active_view not in ("main", "settings", "logs", "proxy"):
                         self.active_view = "main"
                     self.selected_account_idx = data.get("selected_account_idx", 0)
                     self.daemon_paused = data.get("daemon_paused", False)
@@ -117,29 +77,33 @@ class TelegramHub:
                 log.warning(f"Could not load hub state: {e}")
 
     def _save_state(self):
-        os.makedirs(os.path.dirname(self.STATE_FILE), exist_ok=True)
         try:
-            with open(self.STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "dashboard_message_id": self.dashboard_message_id,
-                        "active_view": self.active_view,
-                        "selected_account_idx": self.selected_account_idx,
-                        "daemon_paused": self.daemon_paused,
-                    },
-                    f,
-                    indent=2,
-                )
+            atomic_write_json(
+                self.STATE_FILE,
+                {
+                    "dashboard_message_id": self.dashboard_message_id,
+                    "active_view": self.active_view,
+                    "selected_account_idx": self.selected_account_idx,
+                    "daemon_paused": self.daemon_paused,
+                },
+            )
         except Exception as e:
             log.warning(f"Could not save hub state: {e}")
 
     def load_config(self) -> Dict[str, Any]:
+        if not os.path.exists(self.CONFIG_FILE):
+            return {
+                "accounts": [],
+                "intervals": {
+                    "routine_check_interval_seconds": 14400,
+                    "vault_boss_check_interval_seconds": 1800,
+                },
+            }
         with open(self.CONFIG_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
 
     def save_config(self, cfg: Dict[str, Any]):
-        with open(self.CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
+        atomic_write_json(self.CONFIG_FILE, cfg)
 
     def record_account_result(self, account_name: str, res: Dict[str, Any]):
         st = res.get("stats", {})
@@ -177,19 +141,29 @@ class TelegramHub:
 
     # ───────────── Telegram API Calls ─────────────
 
-    async def api_call(self, method: str, payload: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    async def _api_request(
+        self, method: str, payload: Optional[Dict[str, Any]] = None
+    ) -> tuple[bool, Any, str]:
+        """Executes a Bot API POST and returns (ok, result, error_description)."""
         client = await self.get_client()
         url = f"{self.base_url}/{method}"
         try:
             resp = await client.post(url, json=payload or {})
             data = resp.json()
             if not data.get("ok"):
-                log.debug(f"Telegram API {method} error: {data.get('description')}")
-                return None
-            return data.get("result")
+                desc = str(data.get("description") or f"HTTP {resp.status_code}")
+                if "message is not modified" not in desc.lower():
+                    log.warning(f"Telegram API {method} error: {desc}")
+                return False, None, desc
+            return True, data.get("result"), ""
         except Exception as e:
-            log.warning(f"Telegram API request failed on {method}: {e}")
-            return None
+            err = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            log.warning(f"Telegram API request failed on {method}: {err}")
+            return False, None, err
+
+    async def api_call(self, method: str, payload: Optional[Dict[str, Any]] = None) -> Optional[Any]:
+        ok, result, _ = await self._api_request(method, payload)
+        return result if ok else None
 
     async def answer_callback_query(self, callback_query_id: str, text: Optional[str] = None):
         payload = {"callback_query_id": callback_query_id}
@@ -200,20 +174,20 @@ class TelegramHub:
     async def delete_message(self, chat_id: str, message_id: int):
         await self.api_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
-    async def _send_prompt(self, text: str):
+    async def _send_prompt(self, text: str, reply_markup: Optional[Dict[str, Any]] = None):
         """Replaces any prior temporary prompt message so the chat stays tidy."""
         if self.temp_prompt_id:
             await self.delete_message(self.allowed_chat_id, self.temp_prompt_id)
             self.temp_prompt_id = None
-        prompt = await self.api_call(
-            "sendMessage",
-            {
-                "chat_id": self.allowed_chat_id,
-                "text": text,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-        )
+        payload: Dict[str, Any] = {
+            "chat_id": self.allowed_chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        prompt = await self.api_call("sendMessage", payload)
         if prompt:
             self.temp_prompt_id = prompt.get("message_id")
 
@@ -223,15 +197,6 @@ class TelegramHub:
         if self.temp_prompt_id:
             await self.delete_message(self.allowed_chat_id, self.temp_prompt_id)
             self.temp_prompt_id = None
-
-    async def _reset_pending_inputs(self):
-        self.user_state = None
-        self._pending_api_id = None
-        self._post_telethon_action = None
-        self._pending_link_account_idx = None
-        if self.pending_telethon_login:
-            await self.pending_telethon_login.cleanup()
-            self.pending_telethon_login = None
 
     def _get_selected_account(self, config: Dict[str, Any]) -> tuple[int, Optional[Dict[str, Any]]]:
         accounts = config.get("accounts", [])
@@ -246,7 +211,6 @@ class TelegramHub:
     def render_main_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
         accounts = config.get("accounts", [])
         total_accs = len(accounts)
-        has_api = has_telethon_api_creds(config)
 
         status_icon = (
             "⏸️ Paused"
@@ -255,17 +219,13 @@ class TelegramHub:
         )
 
         lines = [
-            f"⚡ <b>MY AGE AUTOMATION HUB</b>",
+            "⚡ <b>MY AGE AUTOMATION HUB</b>",
             f"{status_icon} · {total_accs} Account{'s' if total_accs != 1 else ''}\n",
         ]
 
         if not accounts:
             lines.append("⚠️ <i>No accounts configured yet.</i>\n")
-            if not has_api:
-                lines.append("1️⃣ Tap <b>Setup Telethon API</b> once (from my.telegram.org).")
-                lines.append("2️⃣ Tap <b>Add Account</b> to log in with phone or initData.\n")
-            else:
-                lines.append("Tap <b>➕ Add Account</b> below to log in via phone or paste initData.\n")
+            lines.append("Tap <b>➕ Add / Update Account</b> below and paste your <code>initData</code> string (or WebApp URL).\n")
         else:
             idx, acc = self._get_selected_account(config)
             acc_name = acc.get("name", f"Account #{idx + 1}")
@@ -289,17 +249,17 @@ class TelegramHub:
                 spins_str = "Not synced yet"
                 boss_str = "Standby"
 
-            telethon_str = "✅ Linked (Auto-Refresh)" if account_has_telethon_session(acc) else "⚠️ Manual initData"
-            proxy_str = "🌐 Proxy Active" if acc.get("proxy") else "Direct (No Proxy)"
+            proxy_val = acc.get("proxy")
+            proxy_str = f"🌐 {html.escape(proxy_val.split('@')[-1])}" if proxy_val else "Direct (No Proxy)"
 
-            lines.append(f"👤 <b>{safe_name}</b>" + (f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else ""))
+            disabled_tag = " <i>(Disabled)</i>" if not acc.get("enabled", True) else ""
+            lines.append(f"👤 <b>{safe_name}</b>" + (f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else "") + disabled_tag)
             lines.append(f"├ 💰 <b>Balance:</b> <code>{points_str}</code>")
             lines.append(f"├ 📅 <b>Daily Streak:</b> {streak_str}")
             lines.append(f"├ 🏦 <b>Vault Drip:</b> {vault_str}")
             lines.append(f"├ ⏳ <b>Hourglass Codes:</b> {codes_str}")
             lines.append(f"├ 🎰 <b>Spins:</b> {spins_str}")
             lines.append(f"├ ⚔️ <b>Boss Status:</b> {boss_str}")
-            lines.append(f"├ 🔗 <b>Telethon:</b> {telethon_str}")
             lines.append(f"└ 🌐 <b>Network:</b> {proxy_str}\n")
 
         if not accounts:
@@ -330,12 +290,8 @@ class TelegramHub:
             row2.append({"text": "⚙️ Settings", "callback_data": "view_settings"})
             keyboard.append(row2)
 
-        # Hide "Setup Telethon API" automatically once configured
-        if not has_api:
-            keyboard.append([{"text": "🔑 Setup Telethon API", "callback_data": "setup_telethon_api"}])
-
         keyboard.append([
-            {"text": "➕ Add Account", "callback_data": "view_add_account"},
+            {"text": "➕ Add / Update Account", "callback_data": "add_account"},
             {"text": "📜 Live Logs", "callback_data": "view_logs"},
         ])
 
@@ -347,26 +303,6 @@ class TelegramHub:
 
         return "\n".join(lines), keyboard
 
-    def render_add_account_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
-        has_api = has_telethon_api_creds(config)
-        lines = [
-            "➕ <b>ADD ACCOUNT</b>\n",
-            "Choose how to connect an account:\n",
-            "• <b>📱 Login via Phone (Telethon)</b>\n"
-            "  <i>Logs in via OTP inside chat, auto-extracts initData, auto-refreshes tokens every 24h, and auto-joins channels.</i>\n",
-            "• <b>📋 Paste initData Manually</b>\n"
-            "  <i>Quick manual import if you copied tgWebAppData yourself.</i>\n",
-        ]
-        if not has_api:
-            lines.append("<i>ℹ️ Phone login will ask for your Telethon API ID & Hash once (and save them globally).</i>")
-
-        keyboard = [
-            [{"text": "📱 Login via Phone (Recommended)", "callback_data": "add_acc_phone"}],
-            [{"text": "📋 Paste initData Manually", "callback_data": "add_acc_init"}],
-            [{"text": "◀ Back to Hub", "callback_data": "view_main"}],
-        ]
-        return "\n".join(lines), keyboard
-
     def render_settings_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
         _, acc = self._get_selected_account(config)
         if not acc:
@@ -374,12 +310,10 @@ class TelegramHub:
 
         acc_name = html.escape(acc.get("name", "Account"))
         s = acc.get("settings", {})
-        linked = account_has_telethon_session(acc)
 
         lines = [
-            f"⚙️ <b>AUTOMATION SETTINGS</b>",
+            "⚙️ <b>AUTOMATION SETTINGS</b>",
             f"👤 {acc_name}\n",
-            f"<b>Telethon Auto-Refresh:</b> {'✅ Linked' if linked else '⚠️ Not linked yet'}\n",
             "Tap any option below to toggle it on/off:\n",
         ]
 
@@ -387,7 +321,8 @@ class TelegramHub:
             return "✅ ON" if val else "❌ OFF"
 
         proxy_val = acc.get("proxy")
-        proxy_label = f"🌐 Proxy: {proxy_val[:28] + '...' if proxy_val and len(proxy_val) > 28 else proxy_val or 'None'}"
+        proxy_short = proxy_val.split("@")[-1] if proxy_val else "None"
+        proxy_label = f"🌐 Proxy: {proxy_short[:26] + '...' if len(proxy_short) > 26 else proxy_short}"
 
         keyboard = [
             [
@@ -407,16 +342,11 @@ class TelegramHub:
                 {"text": f"Boss Raids: {icon(s.get('auto_boss', True))}", "callback_data": "tog:auto_boss"},
             ],
             [{"text": proxy_label, "callback_data": "view_proxy"}],
+            [
+                {"text": "🗑️ Remove Account", "callback_data": "view_confirm_delete"},
+                {"text": "◀ Back to Hub", "callback_data": "view_main"},
+            ],
         ]
-
-        # Hide Link Telethon automatically once this account is already linked
-        if not linked:
-            keyboard.append([{"text": "🔗 Link Telethon (Phone Login)", "callback_data": "link_telethon"}])
-
-        keyboard.append([
-            {"text": "🗑️ Remove Account", "callback_data": "view_confirm_delete"},
-            {"text": "◀ Back to Hub", "callback_data": "view_main"},
-        ])
 
         return "\n".join(lines), keyboard
 
@@ -427,25 +357,33 @@ class TelegramHub:
 
         acc_name = html.escape(acc.get("name", "Account"))
         proxy = acc.get("proxy")
+        pool = load_proxy_pool()
 
         lines = [
-            f"🌐 <b>PROXY MANAGEMENT</b>",
-            f"👤 {acc_name}\n",
+            "🌐 <b>PROXY MANAGEMENT</b>",
+            f"👤 {acc_name}",
+            f"📦 <b>Proxy Pool:</b> {len(pool)} loaded (<code>proxies.txt</code>)\n",
         ]
         if proxy:
             lines.append(f"<b>Current Proxy:</b>\n<code>{html.escape(str(proxy))}</code>\n")
-            lines.append("<i>Tap 'Set New Proxy' to change or 'Remove Proxy' to disable.</i>")
+            lines.append("<i>Change manually, auto-pick from pool, or remove below.</i>")
         else:
             lines.append("<b>Proxy:</b> <i>None configured</i>\n")
             lines.append(
-                "Route this account's API &amp; Telethon traffic through a proxy.\n"
+                "Route this account's traffic through a proxy.\n"
                 "Supported formats:\n"
+                "  • <code>IP:PORT:USER:PASS</code> (Webshare)\n"
                 "  • <code>socks5://user:pass@host:port</code>\n"
-                "  • <code>socks5://host:port</code>\n"
                 "  • <code>http://user:pass@host:port</code>\n"
             )
 
-        keyboard = [[{"text": "✏️ Set / Change Proxy", "callback_data": "proxy_set"}]]
+        keyboard: List[List[Dict[str, str]]] = []
+        if pool:
+            keyboard.append([{"text": f"🎲 Auto-Pick From Pool ({len(pool)})", "callback_data": "proxy_auto_assign"}])
+        keyboard.append([
+            {"text": "✏️ Set Custom Proxy", "callback_data": "proxy_set"},
+            {"text": "➕ Add Pool Proxies", "callback_data": "proxy_pool_add"},
+        ])
         if proxy:
             keyboard.append([{"text": "🗑️ Remove Proxy", "callback_data": "proxy_remove"}])
         keyboard.append([{"text": "◀ Back to Settings", "callback_data": "view_settings"}])
@@ -484,10 +422,12 @@ class TelegramHub:
                     for l in recent:
                         text = l.strip()
                         if "]: " in text:
-                            parts = text.split("]: ")
-                            entry = f"• {parts[-1]}" if len(parts) > 1 else f"• {text}"
+                            parts = text.split("]: ", 1)
+                            entry = f"• {parts[1]}"
                         else:
-                            entry = f"• {text[:80]}"
+                            entry = f"• {text}"
+                        if len(entry) > 120:
+                            entry = entry[:117] + "..."
                         clean_recent.append(html.escape(entry))
                     lines.append("<code>" + "\n".join(clean_recent) + "</code>\n")
                 else:
@@ -503,203 +443,85 @@ class TelegramHub:
         ]
         return "\n".join(lines), keyboard
 
-    # ───────────── Bubble Update & Pin Engine ─────────────
+    # ───────────── Single-Bubble Update Engine ─────────────
 
     async def update_dashboard(self, force_new: bool = False):
-        """Updates the existing dashboard message in-place, or creates and pins a new one."""
-        cfg = self.load_config()
+        """Updates the existing dashboard bubble in-place (serialized via lock, never pins)."""
+        async with self._dashboard_lock:
+            cfg = self.load_config()
 
-        if self.active_view == "settings":
-            text, keyboard = self.render_settings_view(cfg)
-        elif self.active_view == "logs":
-            text, keyboard = self.render_logs_view()
-        elif self.active_view == "proxy":
-            text, keyboard = self.render_proxy_view(cfg)
-        elif self.active_view == "add_account":
-            text, keyboard = self.render_add_account_view(cfg)
-        elif self.active_view == "confirm_delete":
-            text, keyboard = self.render_confirm_delete_view(cfg)
-        else:
-            text, keyboard = self.render_main_view(cfg)
+            if self.active_view == "settings":
+                text, keyboard = self.render_settings_view(cfg)
+            elif self.active_view == "logs":
+                text, keyboard = self.render_logs_view()
+            elif self.active_view == "proxy":
+                text, keyboard = self.render_proxy_view(cfg)
+            elif self.active_view == "confirm_delete":
+                text, keyboard = self.render_confirm_delete_view(cfg)
+            else:
+                text, keyboard = self.render_main_view(cfg)
 
-        payload: Dict[str, Any] = {
-            "chat_id": self.allowed_chat_id,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-            "reply_markup": {"inline_keyboard": keyboard},
-        }
+            payload: Dict[str, Any] = {
+                "chat_id": self.allowed_chat_id,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+                "reply_markup": {"inline_keyboard": keyboard},
+            }
 
-        if self.dashboard_message_id and not force_new:
-            payload["message_id"] = self.dashboard_message_id
-            result = await self.api_call("editMessageText", payload)
-            if result:
-                return
+            if self.dashboard_message_id and not force_new:
+                payload["message_id"] = self.dashboard_message_id
+                ok, _, err_desc = await self._api_request("editMessageText", payload)
+                if ok or "message is not modified" in err_desc.lower():
+                    return
+                unrecoverable = (
+                    "not found",
+                    "can't be edited",
+                    "message_id_invalid",
+                    "message to edit not found",
+                )
+                if not any(tok in err_desc.lower() for tok in unrecoverable):
+                    return
 
-        payload.pop("message_id", None)
-        res = await self.api_call("sendMessage", payload)
-        if res:
-            self.dashboard_message_id = res.get("message_id")
-            self._save_state()
-            await self.api_call(
-                "pinChatMessage",
-                {
-                    "chat_id": self.allowed_chat_id,
-                    "message_id": self.dashboard_message_id,
-                    "disable_notification": True,
-                },
-            )
-
-    # ───────────── Onboarding Helpers ─────────────
-
-    async def _begin_telethon_api_setup(self, post_action: Optional[str] = None, link_idx: Optional[int] = None):
-        self._post_telethon_action = post_action
-        self._pending_link_account_idx = link_idx
-        self.user_state = "waiting_telethon_api_id"
-        await self._send_prompt(
-            "🔑 <b>Setup Telethon API (One-Time)</b>\n\n"
-            "Get your app keys from <a href='https://my.telegram.org'>my.telegram.org</a> → <i>API development tools</i>.\n\n"
-            "Step 1/2: Send your numeric <b>API ID</b> (e.g. <code>12345678</code>):\n\n"
-            "<i>(Send /cancel to abort)</i>"
-        )
-
-    async def _begin_phone_login(self, link_idx: Optional[int] = None):
-        if not HAS_TELETHON:
-            await self._send_prompt(
-                "❌ <b>Telethon is not installed on this host.</b>\n"
-                "Run <code>pip install -r requirements.txt</code> and restart the daemon."
-            )
-            return
-
-        cfg = self.load_config()
-        if not has_telethon_api_creds(cfg):
-            post_action = "link_account" if link_idx is not None else "add_phone"
-            await self._begin_telethon_api_setup(post_action=post_action, link_idx=link_idx)
-            return
-
-        self._pending_link_account_idx = link_idx
-        self.user_state = "waiting_telethon_phone"
-        title = "🔗 <b>Link Telethon to Account</b>" if link_idx is not None else "📱 <b>Add Account via Phone</b>"
-        await self._send_prompt(
-            f"{title}\n\n"
-            "Send your Telegram phone number in international format\n"
-            "(e.g. <code>+2348012345678</code>):\n\n"
-            "<i>(Send /cancel to abort)</i>"
-        )
+            old_message_id = self.dashboard_message_id
+            payload.pop("message_id", None)
+            res = await self.api_call("sendMessage", payload)
+            if res:
+                new_message_id = res.get("message_id")
+                self.dashboard_message_id = new_message_id
+                self._save_state()
+                if old_message_id and old_message_id != new_message_id:
+                    await self.delete_message(self.allowed_chat_id, old_message_id)
 
     async def _upsert_account_and_save(
         self,
         name: str,
         init_data: str,
-        telethon_data: Optional[Dict[str, Any]] = None,
         link_idx: Optional[int] = None,
+        proxy_url: Optional[str] = None,
     ) -> int:
         cfg = self.load_config()
-        accounts = cfg.setdefault("accounts", [])
-        target_uid = _extract_tg_user_id_from_init_data(init_data) if init_data else None
-        if not target_uid and telethon_data:
-            target_uid = telethon_data.get("tg_id")
-
-        matched_idx = link_idx
-        if matched_idx is None and target_uid is not None:
-            for i, existing in enumerate(accounts):
-                existing_uid = _extract_tg_user_id_from_init_data(existing.get("init_data", ""))
-                if existing_uid == target_uid:
-                    matched_idx = i
-                    break
-
-        if matched_idx is not None and 0 <= matched_idx < len(accounts):
-            acc = accounts[matched_idx]
-            if init_data:
-                acc["init_data"] = init_data
-            if telethon_data:
-                t_block = acc.setdefault("telethon", {})
-                t_block["phone"] = telethon_data["phone"]
-                t_block["session_str"] = telethon_data["session_str"]
-            self.save_config(cfg)
-            return matched_idx
-
-        # Pick a stable user-agent derived from this account's init_data and persist it
-        # so the fingerprint never changes across daemon restarts.
         from core.client import MyAgeClient
         pinned_agent = MyAgeClient._deterministic_agent(init_data or name)
-
-        new_acc: Dict[str, Any] = {
-            "name": name,
-            "enabled": True,
-            "init_data": init_data,
-            "platform": "tdesktop",
-            "user_agent": pinned_agent,
-            "proxy": None,
-            "telethon": (
-                {
-                    "phone": telethon_data["phone"],
-                    "session_str": telethon_data["session_str"],
-                }
-                if telethon_data
-                else {"phone": None, "session_str": None}
-            ),
-            "settings": _default_account_settings(),
-        }
-        accounts.append(new_acc)
-        self.save_config(cfg)
-        return len(accounts) - 1
-
-    async def _finish_telethon_login(self, payload: Dict[str, Any], chat_id: str, msg_id: int):
-        session_str = payload.get("session_str")
-        phone = payload.get("phone")
-        init_data = payload.get("init_data") or ""
-        tg_name = payload.get("tg_name") or phone or "Account"
-        link_idx = self._pending_link_account_idx
-
-        final_name = tg_name
-        if init_data:
-            from core.api import MyAgeAPI
-            from core.client import MyAgeClient
-
-            proxy_url = None
-            if link_idx is not None:
-                accs = self.load_config().get("accounts", [])
-                if 0 <= link_idx < len(accs):
-                    proxy_url = accs[link_idx].get("proxy")
-
-            test_client = MyAgeClient(init_data=init_data, proxy=proxy_url)
-            try:
-                s_resp = await MyAgeAPI(test_client).get_session()
-                u = s_resp.get("user", {})
-                final_name = u.get("name") or tg_name
-                self._record_session_snapshot(final_name, s_resp)
-            except Exception as e:
-                log.warning(f"MyAge session check after phone login failed: {e}")
-            finally:
-                await test_client.close()
-
-        saved_idx = await self._upsert_account_and_save(
-            name=final_name,
+        saved_idx = upsert_account_record(
+            cfg,
+            name=name,
             init_data=init_data,
-            telethon_data={
-                "phone": phone,
-                "session_str": session_str,
-                "tg_id": payload.get("tg_id"),
-            },
             link_idx=link_idx,
+            proxy_url=proxy_url,
+            user_agent=pinned_agent,
         )
-
-        await self._cleanup_prompt(chat_id, msg_id)
-        await self._reset_pending_inputs()
-        self.selected_account_idx = saved_idx
-        self.active_view = "settings" if link_idx is not None else "main"
-        self._save_state()
-        await self.update_dashboard()
+        self.save_config(cfg)
+        return saved_idx
 
     # ───────────── Polling & Callback Router ─────────────
 
     async def handle_callback_query(self, cb: Dict[str, Any]):
         cb_id = cb.get("id")
         data = cb.get("data", "")
-        chat_id = str(cb.get("message", {}).get("chat", {}).get("id"))
+        chat_id = str(((cb.get("message") or {}).get("chat") or {}).get("id", ""))
 
-        if chat_id != self.allowed_chat_id:
+        if not chat_id or chat_id != self.allowed_chat_id:
             await self.answer_callback_query(cb_id, "Unauthorized access.")
             return
 
@@ -709,7 +531,11 @@ class TelegramHub:
             await self.answer_callback_query(cb_id)
             return
 
-        elif data == "run_now":
+        if self.user_state is not None and not data.startswith("tog:") and data != "cancel_input":
+            self.user_state = None
+            await self._cleanup_prompt(chat_id)
+
+        if data == "run_now":
             if self.is_running_cycle:
                 await self.answer_callback_query(cb_id, "A cycle is already in progress!")
                 return
@@ -719,13 +545,12 @@ class TelegramHub:
             if self.bot_orchestrator:
                 asyncio.create_task(self._trigger_run())
 
-        elif data in ("view_main", "view_settings", "view_logs", "view_proxy", "view_add_account", "view_confirm_delete"):
+        elif data in ("view_main", "view_settings", "view_logs", "view_proxy", "view_confirm_delete"):
             view_map = {
                 "view_main": "main",
                 "view_settings": "settings",
                 "view_logs": "logs",
                 "view_proxy": "proxy",
-                "view_add_account": "add_account",
                 "view_confirm_delete": "confirm_delete",
             }
             self.active_view = view_map[data]
@@ -747,7 +572,7 @@ class TelegramHub:
         elif data.startswith("tog:"):
             key = data.split("tog:")[1]
             cfg = self.load_config()
-            idx, acc = self._get_selected_account(cfg)
+            _, acc = self._get_selected_account(cfg)
             if acc:
                 settings = acc.setdefault("settings", {})
                 current_val = settings.get(key, True if key != "auto_tower" else False)
@@ -789,228 +614,90 @@ class TelegramHub:
             await self.answer_callback_query(cb_id, "Proxy removed.")
             await self.update_dashboard()
 
+        elif data == "proxy_auto_assign":
+            cfg = self.load_config()
+            _, acc = self._get_selected_account(cfg)
+            if acc:
+                picked = pick_unused_proxy(cfg)
+                if not picked:
+                    await self.answer_callback_query(cb_id, "Proxy pool is empty! Add proxies first.")
+                    return
+                acc["proxy"] = picked
+                self.save_config(cfg)
+                await self.answer_callback_query(cb_id, "Assigned proxy from pool!")
+            else:
+                await self.answer_callback_query(cb_id)
+            await self.update_dashboard()
+
         elif data == "proxy_set":
             self.user_state = "waiting_for_proxy"
             await self.answer_callback_query(cb_id)
             await self._send_prompt(
-                "🌐 <b>Set Proxy</b>\n\n"
-                "Send your proxy in one of these formats:\n"
+                "🌐 <b>Set Account Proxy</b>\n\n"
+                "Send your proxy in any of these formats:\n"
+                "<code>IP:PORT:USER:PASS</code>\n"
                 "<code>socks5://user:pass@host:port</code>\n"
-                "<code>socks5://host:port</code>\n"
                 "<code>http://user:pass@host:port</code>\n\n"
                 "<i>(Send /cancel to abort)</i>"
             )
 
-        elif data == "setup_telethon_api":
-            await self.answer_callback_query(cb_id)
-            await self._begin_telethon_api_setup()
-
-        elif data == "link_telethon":
-            cfg = self.load_config()
-            idx, _ = self._get_selected_account(cfg)
-            await self.answer_callback_query(cb_id)
-            await self._begin_phone_login(link_idx=idx)
-
-        elif data == "add_acc_phone":
-            await self.answer_callback_query(cb_id)
-            await self._begin_phone_login(link_idx=None)
-
-        elif data in ("add_acc_init", "add_account"):
-            self.user_state = "waiting_for_init_data"
+        elif data == "proxy_pool_add":
+            self.user_state = "waiting_for_proxy_pool"
             await self.answer_callback_query(cb_id)
             await self._send_prompt(
-                "📋 <b>Add Account via initData</b>\n\n"
-                "Paste your <code>initData</code> string (starting with <code>query_id=...</code> or <code>user=...</code>) "
-                "or the WebApp URL below:\n\n"
+                "📦 <b>Add Proxies to Pool (proxies.txt)</b>\n\n"
+                "Paste one or multiple proxy lines (<code>IP:PORT:USER:PASS</code> or URLs). "
+                "New accounts will auto-pick unused proxies from this pool.\n\n"
                 "<i>(Send /cancel to abort)</i>"
             )
 
+        elif data == "cancel_input":
+            self.user_state = None
+            await self._cleanup_prompt(chat_id)
+            await self.answer_callback_query(cb_id, "Cancelled.")
+            await self.update_dashboard()
+
+        elif data in ("add_account", "add_acc_init"):
+            self.user_state = "waiting_for_init_data"
+            await self.answer_callback_query(cb_id)
+            await self._send_prompt(
+                "📋 <b>Add / Update Account (initData)</b>\n\n"
+                "Paste your <code>initData</code> string (starting with <code>query_id=...</code> or <code>user=...</code>) "
+                "or the WebApp URL below.\n"
+                "<i>If that Telegram account already exists, its token updates in-place automatically.</i>\n\n"
+                "<i>(Send /cancel to abort)</i>",
+                reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
+            )
+
     async def handle_message(self, msg: Dict[str, Any]):
-        chat_id = str(msg.get("chat", {}).get("id"))
-        text = msg.get("text", "").strip()
+        chat_id = str((msg.get("chat") or {}).get("id", ""))
+        text = (msg.get("text") or "").strip()
         msg_id = msg.get("message_id")
 
-        if chat_id != self.allowed_chat_id or not text:
+        if not chat_id or chat_id != self.allowed_chat_id or not text:
             return
 
-        # Commands
         if text.startswith("/start") or text.startswith("/hub") or text.startswith("/dashboard"):
-            await self._reset_pending_inputs()
+            self.user_state = None
             await self._cleanup_prompt(chat_id, msg_id)
             self.active_view = "main"
             await self.update_dashboard(force_new=True)
             return
 
         if text == "/cancel":
-            await self._reset_pending_inputs()
+            self.user_state = None
             await self._cleanup_prompt(chat_id, msg_id)
             await self.update_dashboard()
             return
 
-        # Step 1: Telethon API ID
-        if self.user_state == "waiting_telethon_api_id":
-            await self.delete_message(chat_id, msg_id)
-            if not text.isdigit():
-                await self._send_prompt(
-                    "❌ <b>API ID must be numbers only</b> (from my.telegram.org).\n"
-                    "Try again, or send /cancel:"
-                )
-                return
-            self._pending_api_id = int(text)
-            self.user_state = "waiting_telethon_api_hash"
-            await self._send_prompt(
-                "🔑 <b>Setup Telethon API (Step 2/2)</b>\n\n"
-                "Now send your <b>API Hash</b> (32-character string from my.telegram.org):\n\n"
-                "<i>(Send /cancel to abort)</i>"
-            )
-            return
-
-        # Step 2: Telethon API Hash
-        if self.user_state == "waiting_telethon_api_hash":
-            await self.delete_message(chat_id, msg_id)
-            clean_hash = text.strip()
-            if len(clean_hash) < 16 or " " in clean_hash:
-                await self._send_prompt(
-                    "❌ <b>Invalid API Hash.</b> Copy the exact hex string from my.telegram.org, or send /cancel:"
-                )
-                return
-
-            cfg = self.load_config()
-            cfg["telethon"] = {"api_id": self._pending_api_id, "api_hash": clean_hash}
-            self.save_config(cfg)
-
-            post_action = self._post_telethon_action
-            link_idx = self._pending_link_account_idx
-            self._pending_api_id = None
-            self._post_telethon_action = None
-
-            if post_action in ("add_phone", "link_account"):
-                await self._begin_phone_login(link_idx=link_idx)
-            else:
-                await self._cleanup_prompt(chat_id)
-                await self._reset_pending_inputs()
-                self.active_view = "main"
-                await self.update_dashboard()
-            return
-
-        # Phone Login Step 1: Phone Number -> Send OTP
-        if self.user_state == "waiting_telethon_phone":
-            await self.delete_message(chat_id, msg_id)
-            cfg = self.load_config()
-            api_id, api_hash = resolve_telethon_app_creds(cfg)
-            if not api_id or not api_hash:
-                await self._begin_telethon_api_setup(
-                    post_action="link_account" if self._pending_link_account_idx is not None else "add_phone",
-                    link_idx=self._pending_link_account_idx,
-                )
-                return
-
-            proxy_url = None
-            if self._pending_link_account_idx is not None:
-                accs = cfg.get("accounts", [])
-                if 0 <= self._pending_link_account_idx < len(accs):
-                    proxy_url = accs[self._pending_link_account_idx].get("proxy")
-
-            await self._send_prompt("⏳ <i>Sending login code via Telegram...</i>")
-            login = TelethonInteractiveLogin(
-                api_id=api_id,
-                api_hash=api_hash,
-                proxy_url=proxy_url,
-                link_account_idx=self._pending_link_account_idx,
-            )
-            ok, info = await login.start(text)
-            if not ok:
-                # Reset state so user isn't stuck in a dead input loop
-                self.user_state = "waiting_telethon_phone"
-                err_text = html.escape(info) if info else "Unknown error — check your API ID/Hash and try again."
-                await self._send_prompt(
-                    f"❌ <b>Could not send login code:</b>\n<code>{err_text}</code>\n\n"
-                    "Common causes:\n"
-                    "• Wrong API ID or API Hash (re-check at my.telegram.org)\n"
-                    "• Telethon not installed — run <code>pip install -r requirements.txt</code>\n"
-                    "• Phone number format wrong — use <code>+COUNTRYCODE...</code>\n\n"
-                    "Send your phone number again or /cancel:"
-                )
-                return
-
-            self.pending_telethon_login = login
-            self.user_state = "waiting_telethon_code"
-
-            # Build delivery-specific instructions from info returned by start()
-            delivery = info  # "app" | "sms" | "call"
-            if delivery == "sms":
-                where = "📲 Check your <b>SMS messages</b> for a code from Telegram."
-            elif delivery == "call":
-                where = "📞 Telegram will <b>call you</b> and read out the code."
-            else:  # "app" — most common when Telegram is already installed on that phone
-                where = (
-                    "📱 Open <b>Telegram</b> on your phone → tap the chat from <b>Telegram</b>.\n"
-                    "<i>No message? Check <b>Saved Messages</b>, or look on another device logged into that number.</i>"
-                )
-
-            await self._send_prompt(
-                "🔐 <b>Enter Telegram Login Code</b>\n\n"
-                f"{where}\n\n"
-                "⚠️ Type it <b>WITH SPACES</b> (e.g. <code>1 2 3 4 5</code>)\n"
-                "<i>Telegram cancels codes sent as plain digits — always add spaces!</i>\n\n"
-                "<i>(Your reply is auto-deleted. Send /cancel to abort)</i>"
-            )
-            return
-
-        # Phone Login Step 2: OTP Code
-        if self.user_state == "waiting_telethon_code":
-            await self.delete_message(chat_id, msg_id)
-            if not self.pending_telethon_login:
-                await self._reset_pending_inputs()
-                await self._send_prompt("❌ Login session expired. Start again from the Hub.")
-                return
-
-            status, payload = await self.pending_telethon_login.submit_code(text)
-            if status == "need_2fa":
-                self.user_state = "waiting_telethon_2fa"
-                await self._send_prompt(
-                    "🛡️ <b>Two-Step Verification Enabled</b>\n\n"
-                    "Send your Telegram <b>2FA Cloud Password</b> below:\n"
-                    "<i>(Auto-deleted right after login. Send /cancel to abort)</i>"
-                )
-            elif status == "retry":
-                await self._send_prompt(f"⚠️ {payload.get('error', 'Try again:')}")
-            elif status == "error":
-                err = html.escape(str(payload.get("error", "Unknown error")))
-                await self._reset_pending_inputs()
-                await self._send_prompt(f"❌ <b>Login Failed:</b> {err}\n\nTap <b>Add Account</b> on the Hub to retry.")
-            elif status == "ok":
-                await self._finish_telethon_login(payload, chat_id, 0)
-            return
-
-        # Phone Login Step 3: 2FA Password
-        if self.user_state == "waiting_telethon_2fa":
-            await self.delete_message(chat_id, msg_id)
-            if not self.pending_telethon_login:
-                await self._reset_pending_inputs()
-                await self._send_prompt("❌ Login session expired. Start again from the Hub.")
-                return
-
-            status, payload = await self.pending_telethon_login.submit_2fa(text)
-            if status == "retry":
-                await self._send_prompt(f"⚠️ {html.escape(payload.get('error', 'Incorrect password. Try again:'))}")
-            elif status == "error":
-                err = html.escape(str(payload.get("error", "Unknown error")))
-                await self._reset_pending_inputs()
-                await self._send_prompt(f"❌ <b>2FA Login Failed:</b> {err}")
-            elif status == "ok":
-                await self._finish_telethon_login(payload, chat_id, 0)
-            return
-
         # Handle Proxy Input
         if self.user_state == "waiting_for_proxy":
-            proxy_input = text.strip()
-            parsed = urllib.parse.urlparse(proxy_input)
-            if parsed.scheme.lower() not in ("socks5", "socks5h", "socks4", "http", "https") or not parsed.hostname or not parsed.port:
+            norm_proxy = normalize_proxy_url(text)
+            if not norm_proxy:
                 await self.delete_message(chat_id, msg_id)
                 await self._send_prompt(
                     "❌ <b>Invalid proxy format.</b>\n"
-                    "Use <code>socks5://user:pass@host:port</code> or <code>http://host:port</code>\n"
+                    "Use <code>IP:PORT:USER:PASS</code> or <code>socks5://user:pass@host:port</code>\n"
                     "<i>(Send /cancel to abort)</i>"
                 )
                 return
@@ -1018,7 +705,7 @@ class TelegramHub:
             cfg = self.load_config()
             _, acc = self._get_selected_account(cfg)
             if acc:
-                acc["proxy"] = proxy_input
+                acc["proxy"] = norm_proxy
                 self.save_config(cfg)
             await self._cleanup_prompt(chat_id, msg_id)
             self.user_state = None
@@ -1026,27 +713,54 @@ class TelegramHub:
             await self.update_dashboard()
             return
 
-        # Handle Manual initData Onboarding
+        # Handle Proxy Pool Batch Input
+        if self.user_state == "waiting_for_proxy_pool":
+            added, invalid = append_proxies_to_pool(text)
+            await self.delete_message(chat_id, msg_id)
+            if added == 0 and invalid:
+                await self._send_prompt(
+                    "❌ <b>No valid proxies found.</b>\n"
+                    "Paste lines like <code>192.168.1.10:8080:user:pass</code> or <code>socks5://...</code>\n"
+                    "<i>(Send /cancel to abort)</i>"
+                )
+                return
+            await self._cleanup_prompt(chat_id)
+            self.user_state = None
+            self.active_view = "proxy"
+            await self.update_dashboard()
+            return
+
+        # Handle initData Onboarding / Refresh
         if self.user_state == "waiting_for_init_data":
-            clean_init = text
-            if "#tgWebAppData=" in text:
-                clean_init = text.split("#tgWebAppData=")[1].split("&tgWebAppVersion=")[0]
-                clean_init = urllib.parse.unquote(clean_init)
-            elif "tgWebAppData=" in text:
-                clean_init = text.split("tgWebAppData=")[1].split("&")[0]
-                clean_init = urllib.parse.unquote(clean_init)
+            clean_init = extract_init_data_from_url(text)
+            cfg = self.load_config()
+            target_uid = extract_tg_user_id(clean_init)
+            existing_proxy = None
+            for existing in cfg.get("accounts", []):
+                if target_uid is not None and extract_tg_user_id(existing.get("init_data", "")) == target_uid:
+                    existing_proxy = normalize_proxy_url(existing.get("proxy"))
+                    break
+            probe_proxy = existing_proxy or pick_unused_proxy(cfg)
 
             from core.api import MyAgeAPI
             from core.client import MyAgeClient
 
-            test_client = MyAgeClient(init_data=clean_init)
+            test_client = MyAgeClient(init_data=clean_init, proxy=probe_proxy)
             try:
                 s_resp = await MyAgeAPI(test_client).get_session()
                 u = s_resp.get("user", {})
                 new_name = u.get("name") or f"Account #{u.get('id', 'New')}"
-                self._record_session_snapshot(new_name, s_resp)
 
-                saved_idx = await self._upsert_account_and_save(name=new_name, init_data=clean_init)
+                saved_idx = await self._upsert_account_and_save(
+                    name=new_name,
+                    init_data=clean_init,
+                    proxy_url=probe_proxy,
+                )
+                updated_cfg = self.load_config()
+                accs = updated_cfg.get("accounts", [])
+                display_name = accs[saved_idx].get("name", new_name) if 0 <= saved_idx < len(accs) else new_name
+                self._record_session_snapshot(display_name, s_resp)
+
                 await self._cleanup_prompt(chat_id, msg_id)
                 self.user_state = None
                 self.selected_account_idx = saved_idx

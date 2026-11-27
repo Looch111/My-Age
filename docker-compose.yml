@@ -3,11 +3,14 @@ services:
     build: .
     container_name: myage-automation
     restart: unless-stopped
+    env_file:
+      - .env
     volumes:
+      - ./.env:/app/.env
       - ./config.json:/app/config.json
+      - ./proxies.txt:/app/proxies.txt
       - ./logs:/app/logs
       - ./sessions:/app/sessions
     environment:
       - PYTHONUNBUFFERED=1
       - TZ=UTC
-

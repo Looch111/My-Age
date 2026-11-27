@@ -9,6 +9,7 @@ sessions/
 *.session-journal
 config.json
 .env
+proxies.txt
 .venv/
 env/
 

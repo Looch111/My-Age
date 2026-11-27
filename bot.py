@@ -1,13 +1,11 @@
 import asyncio
-import json
-import os
 import random
 from typing import Any, Dict, Optional
 from core.client import MyAgeClient, MyAgeAPIError
 from core.api import MyAgeAPI
-from core.auth import TelethonAuth, resolve_telethon_app_creds
 from core.notifier import TelegramNotifier
 from core.logger import log
+from core.utils import normalize_proxy_url
 
 
 class AccountWorker:
@@ -26,7 +24,7 @@ class AccountWorker:
         self.config_file = config_file
         self.name = account_config.get("name", "Account")
         self.notifier = notifier
-        
+
         # Init settings
         self.settings = account_config.get("settings", {})
         self.auto_daily = self.settings.get("auto_daily", True)
@@ -45,31 +43,12 @@ class AccountWorker:
         self.tower_target_floor = self.settings.get("tower_target_floor", 1)
         self.tower_mode = self.settings.get("tower_mode", "normal")
 
-        # Telethon setup: account overrides global config["telethon"]
-        cfg_for_lookup = full_config
-        if cfg_for_lookup is None and os.path.exists(self.config_file):
-            try:
-                with open(self.config_file, "r", encoding="utf-8") as f:
-                    cfg_for_lookup = json.load(f)
-            except Exception:
-                cfg_for_lookup = {}
-
-        telethon_cfg = account_config.get("telethon") or {}
-        api_id, api_hash = resolve_telethon_app_creds(cfg_for_lookup or {}, account_config)
-        self.telethon = TelethonAuth(
-            api_id=api_id,
-            api_hash=api_hash,
-            session_str=telethon_cfg.get("session_str"),
-            session_file=telethon_cfg.get("session_file"),
-            phone=telethon_cfg.get("phone"),
-            proxy=account_config.get("proxy"),
-        )
-
+        normalized_proxy = normalize_proxy_url(account_config.get("proxy"))
         init_data = account_config.get("init_data", "")
         self.client = MyAgeClient(
             init_data=init_data,
             platform=account_config.get("platform", "tdesktop"),
-            proxy=account_config.get("proxy"),
+            proxy=normalized_proxy,
             user_agent=account_config.get("user_agent")
         )
         self.api = MyAgeAPI(self.client)
@@ -83,46 +62,11 @@ class AccountWorker:
             return f"{sl.get('amount', '')} {sl.get('kind', 'points')}".strip()
         return f"slice #{slice_idx}"
 
-    def _persist_refreshed_init_data(self, fresh_data: str):
-        """Saves refreshed init_data back to config.json so it persists across restarts."""
-        self.config["init_data"] = fresh_data
-        if not os.path.exists(self.config_file):
-            return
-        try:
-            with open(self.config_file, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-            acc_session = (self.config.get("telethon") or {}).get("session_str")
-            updated = False
-            for acc in cfg.get("accounts", []):
-                same_session = acc_session and (acc.get("telethon") or {}).get("session_str") == acc_session
-                if same_session or acc.get("name") == self.name:
-                    acc["init_data"] = fresh_data
-                    updated = True
-                    break
-            if updated:
-                with open(self.config_file, "w", encoding="utf-8") as f:
-                    json.dump(cfg, f, indent=2)
-        except Exception as e:
-            log.debug(f"[{self.name}] Could not persist refreshed init_data: {e}")
-
     async def ensure_valid_auth(self) -> bool:
-        """
-        Refreshes initData via Telethon if expired or missing, or validates existing initData.
-        """
-        if not self.client.init_data and self.telethon.is_configured:
-            fresh_data = await self.telethon.get_fresh_init_data()
-            if fresh_data:
-                self.client.update_init_data(fresh_data)
-                self._persist_refreshed_init_data(fresh_data)
-                return True
-            else:
-                log.error(f"[{self.name}] Failed to obtain fresh initData via Telethon.")
-                return False
-
+        """Checks that init_data is present."""
         if not self.client.init_data:
-            log.error(f"[{self.name}] No init_data provided and Telethon not configured. Please add init_data or link Telethon.")
+            log.error(f"[{self.name}] No init_data configured. Add/update it via @looch11_bot or config.json.")
             return False
-
         return True
 
     async def run_cycle(self) -> Dict[str, Any]:
@@ -134,23 +78,16 @@ class AccountWorker:
         if not await self.ensure_valid_auth():
             return {"success": False, "error": "No valid authentication"}
 
-        # Attempt session retrieval, auto-refresh with Telethon if 401
         try:
             session_resp = await self.api.get_session()
         except MyAgeAPIError as e:
-            if e.status_code == 401 and self.telethon.is_configured:
-                log.warning(f"[{self.name}] Session expired. Attempting automatic Telethon refresh...")
-                fresh_data = await self.telethon.get_fresh_init_data()
-                if fresh_data:
-                    self.client.update_init_data(fresh_data)
-                    self._persist_refreshed_init_data(fresh_data)
-                    session_resp = await self.api.get_session()
-                else:
-                    log.error(f"[{self.name}] Telethon token refresh failed.")
-                    return {"success": False, "error": "Session expired"}
+            if e.status_code == 401:
+                log.error(
+                    f"[{self.name}] Session expired (~24h TTL). Paste fresh initData via 'Add / Update Account' in Telegram."
+                )
             else:
                 log.error(f"[{self.name}] Error loading session: {e}")
-                return {"success": False, "error": str(e)}
+            return {"success": False, "error": str(e)}
 
         user = session_resp.get("user", {})
         initial_points = user.get("points", 0)
@@ -327,10 +264,9 @@ class AccountWorker:
                         needed_presses = max(1, req_presses - done_presses)
 
                         try:
-                            # 0. Auto-join Telegram channel if Telethon is configured
-                            if t_kind == "channel" and task.get("url") and self.telethon.is_configured:
-                                await self.telethon.join_channel(task.get("url"))
-                                await asyncio.sleep(random.uniform(2.5, 4.0))
+                            # 0. Channel task hint
+                            if t_kind == "channel" and task.get("url"):
+                                log.info(f"[{self.name}] Attempting channel task '{t_title}' ({task.get('url')})...")
 
                             # 1. Partner game or offer task
                             elif t_kind in ("offer", "game"):
@@ -345,6 +281,7 @@ class AccountWorker:
                                 await asyncio.sleep(random.uniform(2.0, 3.5))
 
                             # 3. Handle required claim clicks / presses
+                            completed = False
                             for p in range(needed_presses):
                                 current_step = done_presses + p + 1
                                 if req_presses > 1:
@@ -354,14 +291,18 @@ class AccountWorker:
 
                                 t_res = await self.api.claim_task(t_id)
                                 task_obj = t_res.get("task", {})
-                                if task_obj.get("done") or t_res.get("reward") or p == needed_presses - 1:
+                                if task_obj.get("done") or t_res.get("reward") or t_res.get("ok"):
                                     stats["tasks_done"] += 1
+                                    completed = True
                                     log.info(f"[{self.name}] ✅ Task completed: {t_title}")
                                     break
                                 await asyncio.sleep(random.uniform(1.5, 3.0))
 
+                            if not completed:
+                                log.warning(f"[{self.name}] Task '{t_title}' not yet verified/completed by server.")
+
                         except MyAgeAPIError as e:
-                            log.debug(f"[{self.name}] Task '{t_title}' note: {e}")
+                            log.warning(f"[{self.name}] Task '{t_title}' note: {e}")
                         await asyncio.sleep(random.uniform(2.0, 4.0))
             except MyAgeAPIError as e:
                 log.warning(f"[{self.name}] Error loading tasks: {e}")
@@ -420,14 +361,20 @@ class AccountWorker:
                 else:
                     run = tw.get("run")
                     if not run:
-                        log.info(f"[{self.name}] 🏰 Starting Time Tower (Stake: {self.tower_stake:,} AGE, Mode: {self.tower_mode})...")
-                        start_res = await self.api.start_tower(mode=self.tower_mode, stake=self.tower_stake)
-                        run = start_res.get("run")
+                        if initial_points < self.tower_stake:
+                            log.info(f"[{self.name}] 🏰 Skipping Time Tower: balance ({initial_points:,} AGE) below stake ({self.tower_stake:,} AGE).")
+                        else:
+                            log.info(f"[{self.name}] 🏰 Starting Time Tower (Stake: {self.tower_stake:,} AGE, Mode: {self.tower_mode})...")
+                            start_res = await self.api.start_tower(mode=self.tower_mode, stake=self.tower_stake)
+                            run = start_res.get("run")
 
-                    while run and run.get("status") == "open":
+                    max_steps = 25
+                    steps = 0
+                    while run and run.get("status") == "open" and steps < max_steps:
+                        steps += 1
                         current_floor = run.get("floor", 0)
                         if current_floor >= self.tower_target_floor:
-                            log.info(f"[{self.name}] 💰 Target floor {current_floor} reached! Cashed out winnings...")
+                            log.info(f"[{self.name}] 💰 Target floor {current_floor} reached! Cashing out winnings...")
                             cash_res = await self.api.cash_tower(run.get("id"))
                             payout = cash_res.get("run", {}).get("payout", 0)
                             log.info(f"[{self.name}] ✅ Tower climb cashed out! Payout: {payout:,} AGE")

@@ -1,15 +1,7 @@
 {
-  "telethon": {
-    "api_id": null,
-    "api_hash": null
-  },
   "accounts": [],
   "intervals": {
     "routine_check_interval_seconds": 14400,
     "vault_boss_check_interval_seconds": 1800
-  },
-  "telegram_notifications": {
-    "bot_token": "PASTE_YOUR_BOTFATHER_TOKEN_HERE",
-    "chat_id": "PASTE_YOUR_TELEGRAM_CHAT_ID_HERE"
   }
 }

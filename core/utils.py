@@ -1,0 +1,351 @@
+import errno
+import json
+import os
+import re
+import tempfile
+import urllib.parse
+from typing import Any, Dict, Optional, Tuple
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover
+    load_dotenv = None
+
+
+_PLACEHOLDER_VALUES = {
+    "",
+    "PASTE_YOUR_BOTFATHER_TOKEN_HERE",
+    "PASTE_YOUR_TELEGRAM_CHAT_ID_HERE",
+}
+
+
+def extract_init_data_from_url(raw_text: str) -> str:
+    """Extracts decoded tgWebAppData from a Telegram WebApp URL, or returns raw initData."""
+    text = raw_text.strip()
+    if "#tgWebAppData=" in text:
+        fragment = text.split("#tgWebAppData=", 1)[1]
+        raw = fragment.split("&", 1)[0]
+        return urllib.parse.unquote(raw)
+    if "tgWebAppData=" in text:
+        match = re.search(r"tgWebAppData=([^&#]+)", text)
+        if match:
+            return urllib.parse.unquote(match.group(1))
+    return text
+
+
+def extract_tg_user_id(init_data: str) -> Optional[int]:
+    """Extracts the numeric Telegram user ID from an initData query string, if present."""
+    if not init_data:
+        return None
+    try:
+        params = urllib.parse.parse_qs(init_data)
+        user_raw = params.get("user", [None])[0]
+        if user_raw:
+            user_obj = json.loads(user_raw)
+            uid = user_obj.get("id")
+            return int(uid) if uid is not None else None
+    except Exception:
+        pass
+    return None
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+    """Writes text atomically via temp file + os.replace, with EBUSY fallback for Docker mounts."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.replace(tmp_path, abs_path)
+        except OSError as e:
+            if e.errno == errno.EBUSY:
+                with open(abs_path, "w", encoding="utf-8") as direct_f:
+                    direct_f.write(content)
+                    direct_f.flush()
+                    os.fsync(direct_f.fileno())
+                os.remove(tmp_path)
+            else:
+                raise
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def atomic_write_json(path: str, data: Any, indent: int = 2) -> None:
+    """Atomically writes JSON to disk to prevent corruption on crash or interrupt."""
+    _atomic_write_text(path, json.dumps(data, indent=indent) + "\n")
+
+
+def load_env_file(env_path: str = ".env") -> None:
+    """Loads environment variables from .env without overriding explicit shell env vars."""
+    if load_dotenv and os.path.exists(env_path):
+        load_dotenv(env_path, override=False)
+
+
+def _format_env_value(val: str) -> str:
+    val = str(val).replace("\n", "").replace("\r", "").strip()
+    if any(ch in val for ch in (" ", "#", "'", '"')):
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return val
+
+
+def update_env_values(updates: Dict[str, Any], env_path: str = ".env") -> None:
+    """Updates or appends KEY=VALUE pairs in .env and refreshes os.environ immediately."""
+    existing_lines = []
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            existing_lines = f.read().splitlines()
+
+    remaining = {k: str(v) if v is not None else "" for k, v in updates.items()}
+    new_lines = []
+    key_pattern = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+    for line in existing_lines:
+        m = key_pattern.match(line)
+        if m and m.group(1) in remaining:
+            k = m.group(1)
+            val = remaining.pop(k)
+            new_lines.append(f"{k}={_format_env_value(val)}")
+            os.environ[k] = val
+        else:
+            new_lines.append(line)
+
+    if remaining:
+        if new_lines and new_lines[-1].strip():
+            new_lines.append("")
+        for k, val in remaining.items():
+            new_lines.append(f"{k}={_format_env_value(val)}")
+            os.environ[k] = val
+
+    _atomic_write_text(env_path, "\n".join(new_lines) + "\n")
+
+
+def _clean_secret(val: Optional[Any]) -> Optional[str]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return None if s in _PLACEHOLDER_VALUES else s
+
+
+def resolve_bot_creds(config: Optional[Dict[str, Any]] = None) -> Tuple[Optional[str], Optional[str]]:
+    """Resolves (bot_token, chat_id) preferring .env/environment vars over config.json."""
+    load_env_file()
+    notif = (config or {}).get("telegram_notifications") or {}
+    token = _clean_secret(os.getenv("TELEGRAM_BOT_TOKEN")) or _clean_secret(notif.get("bot_token"))
+    chat_id = _clean_secret(os.getenv("TELEGRAM_CHAT_ID")) or _clean_secret(notif.get("chat_id"))
+    return token, chat_id
+
+
+def resolve_routine_interval(config: Optional[Dict[str, Any]] = None) -> int:
+    """Resolves routine interval in seconds preferring ROUTINE_INTERVAL_SECONDS env var."""
+    load_env_file()
+    env_val = _clean_secret(os.getenv("ROUTINE_INTERVAL_SECONDS"))
+    if env_val:
+        try:
+            return max(60, int(env_val))
+        except ValueError:
+            pass
+    intervals = (config or {}).get("intervals") or {}
+    try:
+        return max(60, int(intervals.get("routine_check_interval_seconds", 14400)))
+    except (ValueError, TypeError):
+        return 14400
+
+
+def normalize_proxy_url(raw_proxy: Optional[str], default_scheme: str = "socks5") -> Optional[str]:
+    """
+    Normalizes proxy formats into a standard URL, returning None if invalid.
+    Supports:
+      - socks5://user:pass@host:port / http://user:pass@host:port / socks5h://... / socks4://...
+      - host:port:user:pass (Webshare format -> socks5://user:pass@host:port)
+      - host:port
+      - user:pass@host:port
+    """
+    if not raw_proxy:
+        return None
+    s = raw_proxy.strip()
+    if not s or s.startswith("#"):
+        return None
+
+    candidate = s
+    if "://" not in s:
+        if "@" in s:
+            candidate = f"{default_scheme}://{s}"
+        else:
+            parts = s.split(":")
+            if len(parts) == 4:
+                host, port_str, user, password = parts
+                if not (host and port_str.isdigit()):
+                    return None
+                u_enc = urllib.parse.quote(user, safe="")
+                p_enc = urllib.parse.quote(password, safe="")
+                candidate = f"{default_scheme}://{u_enc}:{p_enc}@{host}:{port_str}"
+            elif len(parts) == 2:
+                host, port_str = parts
+                if not (host and port_str.isdigit()):
+                    return None
+                candidate = f"{default_scheme}://{host}:{port_str}"
+            else:
+                return None
+
+    parsed = urllib.parse.urlparse(candidate)
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    valid_scheme = (parsed.scheme or "").lower() in ("socks5", "socks5h", "socks4", "http", "https")
+    if not valid_scheme or not parsed.hostname or not port or not (1 <= port <= 65535):
+        return None
+    return candidate
+
+
+def is_valid_proxy_url(proxy_url: str) -> bool:
+    """Validates proxy URL or IP:PORT:USER:PASS format."""
+    return normalize_proxy_url(proxy_url) is not None
+
+
+def load_proxy_pool(pool_path: str = "proxies.txt") -> list[str]:
+    """Loads and normalizes all valid proxies from proxies.txt (preserving order, deduplicated)."""
+    if not os.path.exists(pool_path):
+        return []
+    proxies: list[str] = []
+    seen = set()
+    with open(pool_path, "r", encoding="utf-8") as f:
+        for line in f:
+            norm = normalize_proxy_url(line)
+            if norm and norm not in seen:
+                proxies.append(norm)
+                seen.add(norm)
+    return proxies
+
+
+def append_proxies_to_pool(raw_lines: str, pool_path: str = "proxies.txt") -> Tuple[int, list[str]]:
+    """
+    Parses multi-line proxy entries, appends new unique proxies to proxies.txt,
+    and returns (added_count, invalid_lines).
+    """
+    existing = load_proxy_pool(pool_path)
+    seen = set(existing)
+    added = 0
+    invalid: list[str] = []
+    new_raw_lines: list[str] = []
+
+    if os.path.exists(pool_path):
+        with open(pool_path, "r", encoding="utf-8") as f:
+            new_raw_lines = [l.rstrip("\r\n") for l in f]
+
+    for line in raw_lines.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        norm = normalize_proxy_url(stripped)
+        if not norm:
+            invalid.append(stripped)
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            new_raw_lines.append(stripped)
+            added += 1
+
+    if added > 0 or not os.path.exists(pool_path):
+        content = "\n".join(new_raw_lines) + ("\n" if new_raw_lines else "")
+        _atomic_write_text(pool_path, content)
+    return added, invalid
+
+
+def pick_unused_proxy(config: Dict[str, Any], pool_path: str = "proxies.txt") -> Optional[str]:
+    """Picks an unassigned proxy from proxies.txt, or falls back round-robin if all are used."""
+    pool = load_proxy_pool(pool_path)
+    if not pool:
+        return None
+    accounts = config.get("accounts") or []
+    used = {
+        norm
+        for acc in accounts
+        for norm in [normalize_proxy_url(acc.get("proxy"))]
+        if norm
+    }
+    for p in pool:
+        if p not in used:
+            return p
+    return pool[len(accounts) % len(pool)]
+
+
+def default_account_settings() -> Dict[str, Any]:
+    """Returns default automation settings for a newly added My Age account."""
+    return {
+        "auto_daily": True,
+        "auto_vault": True,
+        "auto_spin": True,
+        "auto_mystery": True,
+        "auto_hunt_codes": True,
+        "auto_boss": True,
+        "auto_tasks": True,
+        "auto_achievements": True,
+        "auto_votes": True,
+        "auto_story": True,
+        "boss_min_charges": 10,
+        "auto_tower": False,
+        "tower_stake": 1000,
+        "tower_target_floor": 1,
+        "tower_mode": "normal",
+    }
+
+
+def upsert_account_record(
+    config: Dict[str, Any],
+    name: str,
+    init_data: str,
+    link_idx: Optional[int] = None,
+    proxy_url: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    auto_assign_proxy: bool = True,
+) -> int:
+    """Updates an existing account (by index or Telegram user ID) or appends a new account."""
+    accounts = config.setdefault("accounts", [])
+    target_uid = extract_tg_user_id(init_data) if init_data else None
+
+    matched_idx = link_idx
+    if matched_idx is None and target_uid is not None:
+        for i, existing in enumerate(accounts):
+            if extract_tg_user_id(existing.get("init_data", "")) == target_uid:
+                matched_idx = i
+                break
+
+    norm_proxy = normalize_proxy_url(proxy_url) if proxy_url else None
+
+    if matched_idx is not None and 0 <= matched_idx < len(accounts):
+        acc = accounts[matched_idx]
+        if init_data:
+            acc["init_data"] = init_data
+        if norm_proxy:
+            acc["proxy"] = norm_proxy
+        elif auto_assign_proxy and not acc.get("proxy"):
+            acc["proxy"] = pick_unused_proxy(config)
+        return matched_idx
+
+    if not norm_proxy and auto_assign_proxy:
+        norm_proxy = pick_unused_proxy(config)
+
+    new_acc: Dict[str, Any] = {
+        "name": name,
+        "enabled": True,
+        "init_data": init_data,
+        "platform": "tdesktop",
+        "proxy": norm_proxy,
+        "settings": default_account_settings(),
+    }
+    if user_agent:
+        new_acc["user_agent"] = user_agent
+    accounts.append(new_acc)
+    return len(accounts) - 1
