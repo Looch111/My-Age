@@ -37,6 +37,8 @@ class AccountWorker:
         self.auto_achievements = self.settings.get("auto_achievements", True)
         self.auto_votes = self.settings.get("auto_votes", True)
         self.auto_story = self.settings.get("auto_story", True)
+        self.auto_tag = self.settings.get("auto_tag", True)
+        self.auto_bio = self.settings.get("auto_bio", True)
         self.boss_min_charges = self.settings.get("boss_min_charges", 10)
         self.auto_tower = self.settings.get("auto_tower", False)
         self.tower_stake = self.settings.get("tower_stake", 1000)
@@ -61,6 +63,33 @@ class AccountWorker:
             sl = slices[slice_idx]
             return f"{sl.get('amount', '')} {sl.get('kind', 'points')}".strip()
         return f"slice #{slice_idx}"
+
+    async def _claim_profile_daily_bonus(
+        self,
+        label: str,
+        state: Optional[Dict[str, Any]],
+        claim_fn,
+        missing_hint: str,
+    ) -> int:
+        """Claims daily profile bonuses (Name Tag or Link-in-Bio) if eligible and not paid today."""
+        if not state or state.get("daily", 0) <= 0:
+            return 0
+        if state.get("paidToday"):
+            log.info(f"[{self.name}] {label} already paid today (Streak: {state.get('streak', 1)}d).")
+            return 0
+
+        try:
+            res = await claim_fn()
+            reward = res.get("reward", state.get("daily", 0))
+            streak = res.get("streak", 1)
+            log.info(f"[{self.name}] ✅ {label} claimed! -> +{reward:,} AGE (Streak: {streak}d)")
+            return reward
+        except MyAgeAPIError as e:
+            if e.status_code == 400:
+                log.info(f"[{self.name}] {label} skipped: {e} ({missing_hint})")
+            else:
+                log.warning(f"[{self.name}] {label} check failed: {e}")
+            return 0
 
     async def ensure_valid_auth(self) -> bool:
         """Checks that init_data is present."""
@@ -344,12 +373,43 @@ class AccountWorker:
             except MyAgeAPIError as e:
                 log.debug(f"[{self.name}] Votes note: {e}")
 
-        # 11. Social / Story Bonus
+        # 11. Name Tag (⏳MY AGE APP), Bio Link & Story/X Share
+        if self.auto_tag:
+            tag_state = session_resp.get("tag")
+            tag_emoji = (tag_state or {}).get("emoji") or "⏳MY AGE APP"
+            await self._claim_profile_daily_bonus(
+                label=f"Name Tag ({tag_emoji})",
+                state=tag_state,
+                claim_fn=self.api.check_tag,
+                missing_hint=f"Put '{tag_emoji}' in your Telegram display name",
+            )
+            await asyncio.sleep(random.uniform(1.0, 2.0))
+
+        if self.auto_bio:
+            await self._claim_profile_daily_bonus(
+                label="Link in Bio",
+                state=session_resp.get("bio"),
+                claim_fn=self.api.check_bio,
+                missing_hint="Put your My Age referral link in your Telegram bio",
+            )
+            await asyncio.sleep(random.uniform(1.0, 2.0))
+
         if self.auto_story:
-            try:
-                await self.api.claim_story("story")
-            except Exception:
-                pass
+            story_state = session_resp.get("story") or {}
+            if not story_state.get("done") and story_state.get("reward", 0) > 0:
+                try:
+                    await self.api.claim_story("story")
+                    log.info(f"[{self.name}] 📸 Story share reward claimed!")
+                except Exception:
+                    pass
+            x_state = session_resp.get("xShare") or {}
+            if x_state and not x_state.get("done"):
+                try:
+                    x_res = await self.api.claim_story("x")
+                    if x_res.get("reward", 0) > 0:
+                        log.info(f"[{self.name}] 𝕏 X share reward claimed -> +{x_res.get('reward'):,} AGE!")
+                except Exception:
+                    pass
 
         # 12. Time Tower Game (Optional)
         if self.auto_tower:

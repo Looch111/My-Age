@@ -338,6 +338,10 @@ class TelegramHub:
                 {"text": f"Achievements: {icon(s.get('auto_achievements', True))}", "callback_data": "tog:auto_achievements"},
             ],
             [
+                {"text": f"Name Tag: {icon(s.get('auto_tag', True))}", "callback_data": "tog:auto_tag"},
+                {"text": f"Bio Link: {icon(s.get('auto_bio', True))}", "callback_data": "tog:auto_bio"},
+            ],
+            [
                 {"text": f"Time Tower: {icon(s.get('auto_tower', False))}", "callback_data": "tog:auto_tower"},
                 {"text": f"Boss Raids: {icon(s.get('auto_boss', True))}", "callback_data": "tog:auto_boss"},
             ],

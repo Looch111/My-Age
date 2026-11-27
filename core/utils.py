@@ -294,6 +294,8 @@ def default_account_settings() -> Dict[str, Any]:
         "auto_achievements": True,
         "auto_votes": True,
         "auto_story": True,
+        "auto_tag": True,
+        "auto_bio": True,
         "boss_min_charges": 10,
         "auto_tower": False,
         "tower_stake": 1000,
