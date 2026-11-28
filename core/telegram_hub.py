@@ -8,12 +8,6 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from core.auth import (
-    TelethonQRLogin,
-    render_qr_png_bytes,
-    resolve_telethon_app_creds,
-    test_proxy_connectivity,
-)
 from core.logger import log
 from core.utils import (
     append_proxies_to_pool,
@@ -24,7 +18,6 @@ from core.utils import (
     load_proxy_pool,
     normalize_proxy_url,
     pick_unused_proxy,
-    set_cooldown,
     upsert_account_record,
 )
 
@@ -58,9 +51,6 @@ class TelegramHub:
         self.is_in_quiet_hours: bool = False
         self.next_run_timestamp: Optional[float] = None
         self.account_summaries: Dict[str, Dict[str, Any]] = {}
-        self._qr_task: Optional[asyncio.Task] = None
-        self._qr_msg_id: Optional[int] = None
-        self._qr_2fa_future: Optional[asyncio.Future] = None
 
         self._load_state()
 
@@ -70,7 +60,6 @@ class TelegramHub:
         return self._client
 
     async def close(self):
-        await self._cancel_active_qr()
         if self._client and not self._client.is_closed:
             await self._client.aclose()
             self._client = None
@@ -146,7 +135,6 @@ class TelegramHub:
         self.record_account_result(
             account_name,
             {
-                "success": True,
                 "final_points": points,
                 "stats": {
                     "daily_claimed": not session_resp.get("daily", {}).get("ready", True),
@@ -201,86 +189,6 @@ class TelegramHub:
 
     async def delete_message(self, chat_id: str, message_id: int):
         await self.api_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
-
-    async def send_photo(
-        self,
-        photo_bytes: bytes,
-        caption: str,
-        reply_markup: Optional[Dict[str, Any]] = None,
-    ) -> Optional[Dict[str, Any]]:
-        client = await self.get_client()
-        data: Dict[str, Any] = {
-            "chat_id": self.allowed_chat_id,
-            "caption": caption,
-            "parse_mode": "HTML",
-        }
-        if reply_markup:
-            data["reply_markup"] = json.dumps(reply_markup)
-        try:
-            resp = await client.post(
-                f"{self.base_url}/sendPhoto",
-                data=data,
-                files={"photo": ("qr.png", photo_bytes, "image/png")},
-            )
-            parsed = resp.json()
-            if parsed.get("ok"):
-                return parsed.get("result")
-            log.warning(f"Telegram API sendPhoto error: {parsed.get('description')}")
-        except Exception as e:
-            log.warning(f"Telegram API sendPhoto failed: {e}")
-        return None
-
-    async def edit_photo_media(
-        self,
-        message_id: int,
-        photo_bytes: bytes,
-        caption: str,
-        reply_markup: Optional[Dict[str, Any]] = None,
-    ) -> bool:
-        client = await self.get_client()
-        media_obj = {
-            "type": "photo",
-            "media": "attach://qr",
-            "caption": caption,
-            "parse_mode": "HTML",
-        }
-        data: Dict[str, Any] = {
-            "chat_id": self.allowed_chat_id,
-            "message_id": str(message_id),
-            "media": json.dumps(media_obj),
-        }
-        if reply_markup:
-            data["reply_markup"] = json.dumps(reply_markup)
-        try:
-            resp = await client.post(
-                f"{self.base_url}/editMessageMedia",
-                data=data,
-                files={"qr": ("qr.png", photo_bytes, "image/png")},
-            )
-            parsed = resp.json()
-            if parsed.get("ok"):
-                return True
-            desc = str(parsed.get("description") or "")
-            if "message is not modified" not in desc.lower():
-                log.debug(f"Telegram API editMessageMedia note: {desc}")
-        except Exception as e:
-            log.debug(f"Telegram API editMessageMedia failed: {e}")
-        return False
-
-    async def _cancel_active_qr(self):
-        if self._qr_2fa_future and not self._qr_2fa_future.done():
-            self._qr_2fa_future.cancel()
-        self._qr_2fa_future = None
-        if self._qr_task and not self._qr_task.done():
-            self._qr_task.cancel()
-            try:
-                await self._qr_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        self._qr_task = None
-        if self._qr_msg_id:
-            await self.delete_message(self.allowed_chat_id, self._qr_msg_id)
-            self._qr_msg_id = None
 
     async def _send_prompt(self, text: str, reply_markup: Optional[Dict[str, Any]] = None):
         """Replaces any prior temporary prompt message so the chat stays tidy."""
@@ -639,7 +547,6 @@ class TelegramHub:
         link_idx: Optional[int] = None,
         proxy_url: Optional[str] = None,
         platform: Optional[str] = None,
-        telethon_cfg: Optional[Dict[str, Any]] = None,
     ) -> int:
         cfg = self.load_config()
         from core.client import MyAgeClient
@@ -653,7 +560,6 @@ class TelegramHub:
             proxy_url=proxy_url,
             user_agent=pinned_agent,
             platform=platform,
-            telethon_cfg=telethon_cfg,
         )
         # Ensure existing matched accounts don't keep a mismatched mobile/desktop UA
         acc = cfg["accounts"][saved_idx]
@@ -662,138 +568,6 @@ class TelegramHub:
             acc["user_agent"] = MyAgeClient._deterministic_agent(init_data or name, platform=acc_platform)
         self.save_config(cfg)
         return saved_idx
-
-    async def _run_hub_qr_login(self, api_id: int, api_hash: str) -> None:
-        """Runs Telegram QR onboarding inside chat with PNG image updates & 2FA handling."""
-        try:
-            cfg = self.load_config()
-            http_proxy = pick_unused_proxy(cfg)
-            use_tg_proxy = False
-            if http_proxy:
-                ok, _ = await test_proxy_connectivity(http_proxy, timeout=3.0)
-                use_tg_proxy = ok
-
-            qr_helper = TelethonQRLogin(
-                api_id=api_id,
-                api_hash=api_hash,
-                proxy_url=http_proxy if use_tg_proxy else None,
-                platform="tdesktop",
-                seed=str(api_id),
-            )
-            cancel_markup = {"inline_keyboard": [[{"text": "❌ Cancel QR Login", "callback_data": "cancel_qr_login"}]]}
-
-            async def _on_qr_url(url: str, attempt: int) -> None:
-                png_bytes = render_qr_png_bytes(url)
-                caption = (
-                    f"📱 <b>Scan QR Code to Connect Account</b> (refresh {attempt}/10)\n\n"
-                    "1. Open Telegram on your phone → <b>Settings → Devices → Link Desktop Device</b>\n"
-                    "2. Point camera here <i>(or take a screenshot &amp; tap the Gallery icon inside the scanner)</i>\n\n"
-                    "<i>Auto-refreshes every ~25s until connected...</i>"
-                )
-                if self._qr_msg_id:
-                    await self.edit_photo_media(self._qr_msg_id, png_bytes, caption, reply_markup=cancel_markup)
-                else:
-                    sent = await self.send_photo(png_bytes, caption, reply_markup=cancel_markup)
-                    if sent:
-                        self._qr_msg_id = sent.get("message_id")
-
-            async def _on_need_2fa() -> str:
-                loop = asyncio.get_running_loop()
-                self._qr_2fa_future = loop.create_future()
-                self.user_state = "waiting_for_qr_2fa"
-                await self._send_prompt(
-                    "🔐 <b>Two-Step Verification Enabled</b>\n\n"
-                    "Reply with your Telegram 2FA cloud password now.\n"
-                    "<i>(Your password message will be deleted immediately.)</i>",
-                    reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_qr_login"}]]},
-                )
-                return await asyncio.wait_for(self._qr_2fa_future, timeout=180.0)
-
-            res = await qr_helper.login_interactive(on_qr_url=_on_qr_url, on_need_2fa=_on_need_2fa)
-
-            fresh_cfg = self.load_config()
-            accs = fresh_cfg.get("accounts", [])
-            matched_slot: Optional[int] = None
-            existing_proxy = None
-            existing_platform = "tdesktop"
-            existing_ua = None
-            tg_id = res.get("tg_id")
-
-            if tg_id is not None:
-                for i, acc in enumerate(accs):
-                    uid = extract_tg_user_id(acc.get("init_data", "")) or (acc.get("telethon") or {}).get("tg_id")
-                    if uid == tg_id:
-                        matched_slot = i
-                        existing_proxy = normalize_proxy_url(acc.get("proxy"))
-                        existing_platform = acc.get("platform", "tdesktop")
-                        existing_ua = acc.get("user_agent")
-                        break
-
-            final_proxy = existing_proxy or http_proxy
-            saved_idx = await self._upsert_account_and_save(
-                name=res.get("tg_name") or res.get("phone") or "Account",
-                init_data=res.get("init_data") or "",
-                link_idx=matched_slot,
-                proxy_url=final_proxy,
-                platform=existing_platform if matched_slot is None else None,
-                telethon_cfg={
-                    "phone": res.get("phone"),
-                    "tg_id": tg_id,
-                    "session_str": res.get("session_str"),
-                    "use_proxy": use_tg_proxy if final_proxy == http_proxy else None,
-                },
-            )
-            updated_cfg = self.load_config()
-            updated_accs = updated_cfg.get("accounts", [])
-            saved_acc = updated_accs[saved_idx] if 0 <= saved_idx < len(updated_accs) else {}
-            display_name = saved_acc.get("name", res.get("tg_name") or "Account")
-            acct_key = f"tg:{tg_id}" if tg_id is not None else f"name:{display_name}"
-            cd_path = os.path.join(os.path.dirname(self.STATE_FILE) or "sessions", "cooldowns.json")
-            set_cooldown(acct_key, "auth_paused", 0, cooldown_file=cd_path)
-
-            if res.get("init_data"):
-                try:
-                    from core.api import MyAgeAPI
-                    from core.client import MyAgeClient
-
-                    probe_client = MyAgeClient(
-                        init_data=res["init_data"],
-                        platform=saved_acc.get("platform", existing_platform),
-                        proxy=normalize_proxy_url(saved_acc.get("proxy")) or final_proxy,
-                        user_agent=saved_acc.get("user_agent") or existing_ua,
-                    )
-                    try:
-                        s_resp = await MyAgeAPI(probe_client).get_session()
-                        self._record_session_snapshot(display_name, s_resp)
-                    finally:
-                        await probe_client.close()
-                except Exception as e:
-                    log.debug(f"Initial QR session snapshot skipped for {display_name}: {e}")
-
-            self.selected_account_idx = saved_idx
-            self.active_view = "main"
-            self._save_state()
-            await self.update_dashboard()
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            log.warning(f"Hub QR login error: {e}")
-            await self._send_prompt(
-                f"❌ <b>QR Login Failed:</b> {html.escape(str(e))}\n\n"
-                "You can retry via <b>➕ Add / Update Account</b>.",
-                reply_markup={"inline_keyboard": [[{"text": "❌ Dismiss", "callback_data": "cancel_input"}]]},
-            )
-        finally:
-            if self._qr_2fa_future and not self._qr_2fa_future.done():
-                self._qr_2fa_future.cancel()
-            self._qr_2fa_future = None
-            if self.user_state == "waiting_for_qr_2fa":
-                self.user_state = None
-            if self._qr_msg_id:
-                await self.delete_message(self.allowed_chat_id, self._qr_msg_id)
-                self._qr_msg_id = None
-            if self._qr_task is asyncio.current_task():
-                self._qr_task = None
 
     # ───────────── Polling & Callback Router ─────────────
 
@@ -812,11 +586,9 @@ class TelegramHub:
             await self.answer_callback_query(cb_id)
             return
 
-        if self.user_state is not None and not data.startswith("tog:") and data not in ("cancel_input", "cancel_qr_login"):
+        if self.user_state is not None and not data.startswith("tog:") and data != "cancel_input":
             self.user_state = None
             await self._cleanup_prompt(chat_id)
-        if self._qr_task and not self._qr_task.done() and not data.startswith("tog:") and data not in ("noop", "cancel_qr_login"):
-            await self._cancel_active_qr()
 
         if data == "run_now":
             if self.is_running_cycle:
@@ -941,53 +713,7 @@ class TelegramHub:
             await self.answer_callback_query(cb_id, "Cancelled.")
             await self.update_dashboard()
 
-        elif data == "cancel_qr_login":
-            self.user_state = None
-            await self._cancel_active_qr()
-            await self._cleanup_prompt(chat_id)
-            await self.answer_callback_query(cb_id, "QR login cancelled.")
-            await self.update_dashboard()
-
-        elif data == "add_account":
-            self.user_state = None
-            await self.answer_callback_query(cb_id)
-            await self._send_prompt(
-                "➕ <b>Add / Refresh Account</b>\n\n"
-                "Choose how to connect your Telegram account:\n"
-                "• <b>📱 QR Code Login</b> — link once so <code>initData</code> refreshes automatically every 24h.\n"
-                "• <b>📋 Paste initData</b> — paste raw <code>initData</code> or WebApp URL manually.\n",
-                reply_markup={
-                    "inline_keyboard": [
-                        [{"text": "📱 QR Code Login (Recommended)", "callback_data": "add_acc_qr"}],
-                        [{"text": "📋 Paste initData Manually", "callback_data": "add_acc_init"}],
-                        [{"text": "❌ Cancel", "callback_data": "cancel_input"}],
-                    ]
-                },
-            )
-
-        elif data == "add_acc_qr":
-            await self._cancel_active_qr()
-            await self._cleanup_prompt(chat_id)
-            cfg = self.load_config()
-            api_id, api_hash = resolve_telethon_app_creds(cfg)
-            if not api_id or not api_hash:
-                await self.answer_callback_query(cb_id, "API ID/Hash missing in .env")
-                await self._send_prompt(
-                    "⚠️ <b>Missing Telegram API Credentials</b>\n\n"
-                    "Set <code>TELEGRAM_API_ID</code> and <code>TELEGRAM_API_HASH</code> "
-                    "(from my.telegram.org) in <code>.env</code>, or use <b>Paste initData Manually</b>.",
-                    reply_markup={
-                        "inline_keyboard": [
-                            [{"text": "📋 Paste initData Manually", "callback_data": "add_acc_init"}],
-                            [{"text": "❌ Cancel", "callback_data": "cancel_input"}],
-                        ]
-                    },
-                )
-                return
-            await self.answer_callback_query(cb_id, "Generating QR code...")
-            self._qr_task = asyncio.create_task(self._run_hub_qr_login(api_id, api_hash))
-
-        elif data == "add_acc_init":
+        elif data in ("add_account", "add_acc_init"):
             self.user_state = "waiting_for_init_data"
             await self.answer_callback_query(cb_id)
             await self._send_prompt(
@@ -1009,7 +735,6 @@ class TelegramHub:
 
         if text.startswith("/start") or text.startswith("/hub") or text.startswith("/dashboard"):
             self.user_state = None
-            await self._cancel_active_qr()
             await self._cleanup_prompt(chat_id, msg_id)
             self.active_view = "main"
             await self.update_dashboard(force_new=True)
@@ -1017,19 +742,8 @@ class TelegramHub:
 
         if text == "/cancel":
             self.user_state = None
-            await self._cancel_active_qr()
             await self._cleanup_prompt(chat_id, msg_id)
             await self.update_dashboard()
-            return
-
-        if self.user_state == "waiting_for_qr_2fa":
-            await self.delete_message(chat_id, msg_id)
-            self.user_state = None
-            if self.temp_prompt_id:
-                await self.delete_message(self.allowed_chat_id, self.temp_prompt_id)
-                self.temp_prompt_id = None
-            if self._qr_2fa_future and not self._qr_2fa_future.done():
-                self._qr_2fa_future.set_result(text)
             return
 
         # Handle Proxy Input
@@ -1111,9 +825,6 @@ class TelegramHub:
                 updated_cfg = self.load_config()
                 accs = updated_cfg.get("accounts", [])
                 display_name = accs[saved_idx].get("name", new_name) if 0 <= saved_idx < len(accs) else new_name
-                acct_key = f"tg:{target_uid}" if target_uid is not None else f"name:{display_name}"
-                cd_path = os.path.join(os.path.dirname(self.STATE_FILE) or "sessions", "cooldowns.json")
-                set_cooldown(acct_key, "auth_paused", 0, cooldown_file=cd_path)
                 self._record_session_snapshot(display_name, s_resp)
 
                 await self._cleanup_prompt(chat_id, msg_id)

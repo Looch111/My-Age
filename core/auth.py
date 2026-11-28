@@ -1,12 +1,9 @@
 import asyncio
 import hashlib
-import inspect
 import os
 import socket
-import struct
 import sys
 import urllib.parse
-import zlib
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 from core.logger import log
@@ -228,47 +225,6 @@ def render_qr_terminal(url: str, ansi: Optional[bool] = None) -> str:
     return "\n".join(lines)
 
 
-def _png_chunk(tag: bytes, data: bytes) -> bytes:
-    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-
-
-def render_qr_png_bytes(url: str, box_size: int = 10, border: int = 4) -> bytes:
-    """Renders a grayscale PNG QR image in pure Python stdlib (no Pillow required)."""
-    if not HAS_QRCODE:
-        raise RuntimeError("qrcode package is not installed. Run: pip install -r requirements.txt")
-
-    qr = qrcode.QRCode(
-        version=None,
-        error_correction=qrcode.constants.ERROR_CORRECT_L,
-        box_size=1,
-        border=border,
-    )
-    qr.add_data(url)
-    qr.make(fit=True)
-    matrix = qr.get_matrix()
-    width = len(matrix) * box_size
-    height = width
-
-    raw_scanlines = bytearray()
-    for row in matrix:
-        row_pixels = bytearray()
-        for mod in row:
-            color = 0 if mod else 255
-            row_pixels.extend([color] * box_size)
-        scanline = b"\x00" + bytes(row_pixels)
-        for _ in range(box_size):
-            raw_scanlines.extend(scanline)
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
-    idat = zlib.compress(bytes(raw_scanlines), level=6)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + _png_chunk(b"IHDR", ihdr)
-        + _png_chunk(b"IDAT", idat)
-        + _png_chunk(b"IEND", b"")
-    )
-
-
 class TelethonAuth:
     """
     Automates headless WebApp initData extraction via Telethon StringSession
@@ -435,14 +391,13 @@ class TelethonQRLogin:
 
     async def login_interactive(
         self,
-        on_qr_url: Callable[[str, int], Any],
+        on_qr_url: Callable[[str, int], None],
         on_need_2fa: Callable[[], Awaitable[str]],
         token_timeout: float = 25.0,
         max_refreshes: int = 10,
     ) -> Dict[str, Any]:
         """
         Runs the QR login handshake and returns account identity, StringSession, and initial initData.
-        `on_qr_url` may be either synchronous or async.
         """
         if not HAS_TELETHON:
             raise RuntimeError("Telethon is not installed. Run: .venv/bin/pip install -r requirements.txt")
@@ -464,9 +419,7 @@ class TelethonQRLogin:
 
             user = None
             for attempt in range(1, max_refreshes + 1):
-                cb_res = on_qr_url(qr_login.url, attempt)
-                if inspect.isawaitable(cb_res):
-                    await cb_res
+                on_qr_url(qr_login.url, attempt)
                 try:
                     user = await qr_login.wait(timeout=token_timeout)
                     break
