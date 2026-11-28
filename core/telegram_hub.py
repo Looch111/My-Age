@@ -503,10 +503,12 @@ class TelegramHub:
         init_data: str,
         link_idx: Optional[int] = None,
         proxy_url: Optional[str] = None,
+        platform: Optional[str] = None,
     ) -> int:
         cfg = self.load_config()
         from core.client import MyAgeClient
-        pinned_agent = MyAgeClient._deterministic_agent(init_data or name)
+        resolved_platform = (platform or "tdesktop").strip() or "tdesktop"
+        pinned_agent = MyAgeClient._deterministic_agent(init_data or name, platform=resolved_platform)
         saved_idx = upsert_account_record(
             cfg,
             name=name,
@@ -514,7 +516,13 @@ class TelegramHub:
             link_idx=link_idx,
             proxy_url=proxy_url,
             user_agent=pinned_agent,
+            platform=platform,
         )
+        # Ensure existing matched accounts don't keep a mismatched mobile/desktop UA
+        acc = cfg["accounts"][saved_idx]
+        acc_platform = acc.get("platform", "tdesktop")
+        if not MyAgeClient._is_ua_compatible(acc.get("user_agent", ""), acc_platform):
+            acc["user_agent"] = MyAgeClient._deterministic_agent(init_data or name, platform=acc_platform)
         self.save_config(cfg)
         return saved_idx
 
@@ -740,16 +748,25 @@ class TelegramHub:
             cfg = self.load_config()
             target_uid = extract_tg_user_id(clean_init)
             existing_proxy = None
+            existing_platform = "tdesktop"
+            existing_ua = None
             for existing in cfg.get("accounts", []):
                 if target_uid is not None and extract_tg_user_id(existing.get("init_data", "")) == target_uid:
                     existing_proxy = normalize_proxy_url(existing.get("proxy"))
+                    existing_platform = existing.get("platform", "tdesktop")
+                    existing_ua = existing.get("user_agent")
                     break
             probe_proxy = existing_proxy or pick_unused_proxy(cfg)
 
             from core.api import MyAgeAPI
             from core.client import MyAgeClient
 
-            test_client = MyAgeClient(init_data=clean_init, proxy=probe_proxy)
+            test_client = MyAgeClient(
+                init_data=clean_init,
+                platform=existing_platform,
+                proxy=probe_proxy,
+                user_agent=existing_ua,
+            )
             try:
                 s_resp = await MyAgeAPI(test_client).get_session()
                 u = s_resp.get("user", {})
@@ -759,6 +776,7 @@ class TelegramHub:
                     name=new_name,
                     init_data=clean_init,
                     proxy_url=probe_proxy,
+                    platform=existing_platform,
                 )
                 updated_cfg = self.load_config()
                 accs = updated_cfg.get("accounts", [])

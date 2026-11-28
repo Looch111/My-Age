@@ -54,12 +54,17 @@ async def run_single_round(
     full_config: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Executes one cycle across all enabled accounts with jitter between accounts.
+    Executes one cycle across all enabled accounts in randomized order with natural spacing.
     """
     enabled_accounts = [a for a in accounts if a.get("enabled", True)]
     for acc in accounts:
         if not acc.get("enabled", True):
             log.info(f"Skipping disabled account: {acc.get('name', 'Account')}")
+
+    random.shuffle(enabled_accounts)
+    intervals = (full_config or {}).get("intervals") or {}
+    delay_min = float(intervals.get("account_delay_min_seconds", 25.0))
+    delay_max = max(delay_min, float(intervals.get("account_delay_max_seconds", 75.0)))
 
     results = []
     for i, acc in enumerate(enabled_accounts):
@@ -72,9 +77,9 @@ async def run_single_round(
         finally:
             await worker.close()
 
-        # Add delay between different accounts if multi-account
+        # Spread out requests across accounts to avoid burst correlation
         if i < len(enabled_accounts) - 1:
-            delay = random.uniform(5.0, 15.0)
+            delay = random.uniform(delay_min, delay_max)
             log.info(f"Waiting {delay:.1f}s before processing next account...")
             await asyncio.sleep(delay)
 

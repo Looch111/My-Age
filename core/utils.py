@@ -312,6 +312,7 @@ def upsert_account_record(
     proxy_url: Optional[str] = None,
     user_agent: Optional[str] = None,
     auto_assign_proxy: bool = True,
+    platform: Optional[str] = None,
 ) -> int:
     """Updates an existing account (by index or Telegram user ID) or appends a new account."""
     accounts = config.setdefault("accounts", [])
@@ -330,6 +331,10 @@ def upsert_account_record(
         acc = accounts[matched_idx]
         if init_data:
             acc["init_data"] = init_data
+        if platform:
+            acc["platform"] = platform
+        elif not acc.get("platform"):
+            acc["platform"] = "tdesktop"
         if norm_proxy:
             acc["proxy"] = norm_proxy
         elif auto_assign_proxy and not acc.get("proxy"):
@@ -339,11 +344,12 @@ def upsert_account_record(
     if not norm_proxy and auto_assign_proxy:
         norm_proxy = pick_unused_proxy(config)
 
+    resolved_platform = (platform or "tdesktop").strip() or "tdesktop"
     new_acc: Dict[str, Any] = {
         "name": name,
         "enabled": True,
         "init_data": init_data,
-        "platform": "tdesktop",
+        "platform": resolved_platform,
         "proxy": norm_proxy,
         "settings": default_account_settings(),
     }

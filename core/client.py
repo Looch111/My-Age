@@ -24,9 +24,8 @@ class MyAgeClient:
     """
     BASE_URL = "https://myageapp.xyz/api"
 
-    # A broad pool of realistic desktop + mobile Chrome agents, covering diverse OS/version combos.
-    # The larger the pool, the less likely two accounts share the same fingerprint.
-    AGENT_POOL = [
+    # Platform-specific User-Agent pools so x-tg-platform always matches HTTP User-Agent.
+    DESKTOP_AGENTS = [
         # Windows Chrome
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
@@ -36,35 +35,57 @@ class MyAgeClient:
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_5_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.6613.84 Safari/537.36",
-        # Linux Chrome
+        # Linux Chrome & Firefox
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/116.0",
-        # Android Chrome (mobile Telegram)
+        # Windows Firefox & Edge
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 Edg/128.0.0.0",
+    ]
+    ANDROID_AGENTS = [
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.6613.84 Mobile Safari/537.36",
         "Mozilla/5.0 (Linux; Android 13; Samsung Galaxy S23) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.6533.103 Mobile Safari/537.36",
         "Mozilla/5.0 (Linux; Android 12; Redmi Note 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
         "Mozilla/5.0 (Linux; Android 14; OnePlus 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.6613.88 Mobile Safari/537.36",
-        # iPhone Safari (Telegram iOS)
+    ]
+    IOS_AGENTS = [
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
         "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
-        # Windows Firefox
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/117.0",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
-        # Edge
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 Edg/128.0.0.0",
     ]
+    AGENT_POOL = DESKTOP_AGENTS
 
     @classmethod
-    def _deterministic_agent(cls, seed: str) -> str:
+    def _pool_for_platform(cls, platform: str) -> list[str]:
+        p = (platform or "tdesktop").lower().strip()
+        if p == "android":
+            return cls.ANDROID_AGENTS
+        if p == "ios":
+            return cls.IOS_AGENTS
+        return cls.DESKTOP_AGENTS
+
+    @staticmethod
+    def _is_ua_compatible(user_agent: str, platform: str) -> bool:
+        ua = (user_agent or "").lower()
+        p = (platform or "tdesktop").lower().strip()
+        is_mobile_ua = ("android" in ua) or ("iphone" in ua) or ("mobile" in ua)
+        if p == "android":
+            return "android" in ua
+        if p == "ios":
+            return "iphone" in ua or "ipad" in ua
+        return not is_mobile_ua
+
+    @classmethod
+    def _deterministic_agent(cls, seed: str, platform: str = "tdesktop") -> str:
         """
-        Picks a user-agent that is **stable for the lifetime of an account** but
-        different from other accounts. Prefers the invariant numeric Telegram user ID
-        when present in init_data so the fingerprint never changes on 24h refreshes.
+        Picks a user-agent that matches x-tg-platform and stays **stable for the lifetime
+        of an account**. Prefers the invariant numeric Telegram user ID when present in
+        init_data so the fingerprint never changes on 24h refreshes.
         """
+        pool = cls._pool_for_platform(platform)
         uid = extract_tg_user_id(seed)
         stable_key = f"tg_uid:{uid}" if uid is not None else seed
         h = int(hashlib.sha256(stable_key.encode("utf-8", errors="replace")).hexdigest(), 16)
-        return cls.AGENT_POOL[h % len(cls.AGENT_POOL)]
+        return pool[h % len(pool)]
 
     @staticmethod
     def _normalize_proxy_url(proxy: Optional[str]) -> Optional[str]:
@@ -90,9 +111,11 @@ class MyAgeClient:
 
         self.platform = platform
         self.proxy = self._normalize_proxy_url(proxy)
-        # Explicit override wins (e.g. saved per-account user_agent in config.json);
-        # otherwise derive a stable deterministic agent from the account's user ID / init_data.
-        self.user_agent = user_agent or self._deterministic_agent(self.init_data or str(random.random()))
+        # Honor persisted UA only when compatible with x-tg-platform; self-heal mismatches.
+        if user_agent and self._is_ua_compatible(user_agent, self.platform):
+            self.user_agent = user_agent
+        else:
+            self.user_agent = self._deterministic_agent(self.init_data or str(random.random()), self.platform)
         self.timeout = timeout
         self.max_retries = max_retries
 
