@@ -345,12 +345,28 @@ def _print_accounts_status(cfg: Dict[str, Any]) -> None:
     print("==================================")
 
 
+def _read_stdin_line(prompt_text: str) -> str:
+    sys.stdout.write(prompt_text)
+    sys.stdout.flush()
+    raw = sys.stdin.buffer.readline()
+    if not raw:
+        raise EOFError("Console input stream closed (non-interactive terminal).")
+    return raw.decode("utf-8", errors="replace").strip()
+
+
 async def _prompt_line(prompt_text: str) -> str:
-    return (await asyncio.to_thread(input, prompt_text)).strip()
+    return await asyncio.to_thread(_read_stdin_line, prompt_text)
+
+
+async def _prompt_line_optional(prompt_text: str, default: Optional[str] = None) -> Optional[str]:
+    try:
+        return await _prompt_line(prompt_text)
+    except EOFError:
+        return default
 
 
 async def _resolve_qr_proxy_choice(
-    link_idx: Optional[int], cfg: Dict[str, Any]
+    link_idx: Optional[int], cfg: Dict[str, Any], force_direct: bool = False
 ) -> Tuple[Optional[str], bool]:
     """
     Tests account/pool proxy reachability for Telegram MTProto login and lets the
@@ -359,12 +375,15 @@ async def _resolve_qr_proxy_choice(
     accounts = cfg.get("accounts", [])
     saved_proxy = normalize_proxy_url(accounts[link_idx].get("proxy")) if link_idx is not None else None
     candidate_proxy = saved_proxy or pick_unused_proxy(cfg)
+    if force_direct:
+        return saved_proxy, False
     tried_proxies = set()
 
     while True:
         if not candidate_proxy:
-            raw = await _prompt_line(
-                "Proxy URL / IP:PORT:USER:PASS (press Enter for direct Telegram connection): "
+            raw = await _prompt_line_optional(
+                "Proxy URL / IP:PORT:USER:PASS (press Enter for direct Telegram connection): ",
+                default="",
             )
             if not raw:
                 return None, False
@@ -388,9 +407,9 @@ async def _resolve_qr_proxy_choice(
             "  [2] Pick another proxy from proxies.txt\n"
             "  [3] Connect directly for Telegram QR/refresh (keeps HTTP proxy untouched)"
         )
-        choice = await _prompt_line("Select [1/2/3] (default 3): ")
+        choice = (await _prompt_line_optional("Select [1/2/3] (default 3): ", default="3") or "3").strip()
         if choice == "1":
-            raw = await _prompt_line("Enter working proxy (IP:PORT:USER:PASS or socks5://...): ")
+            raw = await _prompt_line_optional("Enter working proxy (IP:PORT:USER:PASS or socks5://...): ", default="")
             norm = normalize_proxy_url(raw)
             if not norm:
                 print("❌ Invalid proxy format.")
@@ -406,17 +425,28 @@ async def _resolve_qr_proxy_choice(
             return saved_proxy, False
 
 
-async def run_qr_onboarding() -> bool:
+async def run_qr_onboarding(
+    preset_phones: Optional[List[str]] = None,
+    force_direct: bool = False,
+) -> bool:
     """
-    Interactive multi-account terminal QR-code onboarding wizard.
+    Interactive (or --phone scripted) multi-account terminal QR-code onboarding wizard.
+    Handles non-interactive container consoles cleanly without crashing on EOFError.
     Returns True if the user chooses to start the 24/7 daemon right afterwards.
     """
     cfg = load_config()
     api_id, api_hash = resolve_telethon_app_creds(cfg)
     if not api_id or not api_hash:
         print("\nTelegram API credentials (from https://my.telegram.org) are required for QR login.")
-        raw_id = await _prompt_line("Enter TELEGRAM_API_ID: ")
-        raw_hash = await _prompt_line("Enter TELEGRAM_API_HASH: ")
+        try:
+            raw_id = await _prompt_line("Enter TELEGRAM_API_ID: ")
+            raw_hash = await _prompt_line("Enter TELEGRAM_API_HASH: ")
+        except EOFError:
+            print(
+                "\n⚠️ Console has no interactive input stream. Add TELEGRAM_API_ID and TELEGRAM_API_HASH "
+                "to .env, then start the bot and link accounts via Telegram Hub (+ Add / Update Account -> QR Code)."
+            )
+            return False
         if not raw_id.isdigit() or not raw_hash:
             log.error("Valid TELEGRAM_API_ID and TELEGRAM_API_HASH are required.")
             return False
@@ -426,11 +456,36 @@ async def run_qr_onboarding() -> bool:
     print("\n📱 Telegram QR Multi-Account Onboarding")
     print("On your phone: Telegram -> Settings -> Devices -> Link Desktop Device")
 
+    queued_entries: List[str] = []
+    for item in preset_phones or []:
+        for part in str(item).split(","):
+            if part.strip():
+                queued_entries.append(part.strip())
+    using_preset = bool(queued_entries)
+    linked_this_run = 0
+
     while True:
         _print_accounts_status(cfg)
-        entry = await _prompt_line(
-            "\nEnter phone number (e.g. +234...) or account # to connect (or type 'done' to finish): "
-        )
+        if using_preset:
+            if not queued_entries:
+                break
+            entry = queued_entries.pop(0)
+            print(f"\nConnecting target: {entry}")
+        else:
+            try:
+                entry = await _prompt_line(
+                    "\nEnter phone number (e.g. +234...) or account # to connect (or type 'done' to finish): "
+                )
+            except EOFError:
+                print(
+                    "\n⚠️ This server console closed stdin (non-interactive PTY).\n"
+                    "Two easy ways to connect accounts on a hosted panel:\n"
+                    "  1. Start your server normally (`python main.py --daemon`), open your Telegram Hub bot, "
+                    "and tap '➕ Add / Update Account' -> '📱 QR Code Login'.\n"
+                    "  2. Or pass the phone directly: `python main.py --login --phone +234...`"
+                )
+                return False
+
         if not entry or entry.lower() in ("done", "exit", "quit", "q", "start"):
             break
 
@@ -445,7 +500,7 @@ async def run_qr_onboarding() -> bool:
             platform = existing.get("platform", "tdesktop")
             expected_phone = normalize_phone((existing.get("telethon") or {}).get("phone"))
             if not expected_phone:
-                phone_in = await _prompt_line(
+                phone_in = await _prompt_line_optional(
                     f"Optional phone label for '{existing.get('name')}' (Enter to skip): "
                 )
                 expected_phone = normalize_phone(phone_in)
@@ -461,7 +516,9 @@ async def run_qr_onboarding() -> bool:
                     platform = existing.get("platform", "tdesktop")
                     break
 
-        chosen_proxy, use_tg_proxy = await _resolve_qr_proxy_choice(link_idx, cfg)
+        chosen_proxy, use_tg_proxy = await _resolve_qr_proxy_choice(
+            link_idx, cfg, force_direct=force_direct
+        )
         qr_helper = TelethonQRLogin(
             api_id=api_id,
             api_hash=api_hash,
@@ -488,9 +545,10 @@ async def run_qr_onboarding() -> bool:
 
         scanned_phone = res.get("phone") or ""
         if expected_phone and scanned_phone and expected_phone.lstrip("+") != scanned_phone.lstrip("+"):
-            confirm = await _prompt_line(
+            confirm = await _prompt_line_optional(
                 f"⚠️ Scanned phone {scanned_phone} differs from entered {expected_phone}. "
-                f"Save anyway as {res.get('tg_name')}? [Y/n]: "
+                f"Save anyway as {res.get('tg_name')}? [Y/n]: ",
+                default="y",
             )
             if confirm.lower() in ("n", "no"):
                 print("Skipped saving this scan.")
@@ -536,6 +594,7 @@ async def run_qr_onboarding() -> bool:
             },
         )
         atomic_write_json(CONFIG_FILE, cfg)
+        linked_this_run += 1
         saved_acc = cfg["accounts"][saved_idx]
         init_status = "YES" if res.get("init_data") else "NO (will retry next cycle)"
         print(
@@ -544,13 +603,28 @@ async def run_qr_onboarding() -> bool:
         )
 
     _print_accounts_status(cfg)
-    launch = await _prompt_line("\nStart 24/7 daemon & Telegram Hub monitoring now? [Y/n]: ")
+    if using_preset and linked_this_run > 0:
+        launch = await _prompt_line_optional("\nStart 24/7 daemon & Telegram Hub monitoring now? [y/N]: ", default="n")
+        return (launch or "").lower() in ("y", "yes")
+    launch = await _prompt_line_optional("\nStart 24/7 daemon & Telegram Hub monitoring now? [Y/n]: ", default="n")
+    if launch is None:
+        return False
     return launch.lower() not in ("n", "no")
 
 
 def main():
     parser = argparse.ArgumentParser(description="My Age Telegram Mini App Automation Tool")
     parser.add_argument("--login", action="store_true", help="Connect Telegram accounts interactively via QR code")
+    parser.add_argument(
+        "--phone",
+        action="append",
+        help="Optional phone number or account # for non-interactive --login (repeatable)",
+    )
+    parser.add_argument(
+        "--direct",
+        action="store_true",
+        help="Connect Telegram MTProto directly during --login without routing Telegram through proxy",
+    )
     parser.add_argument("--once", action="store_true", help="Run a single automation round and exit")
     parser.add_argument("--daemon", action="store_true", help="Run continuously in background with Telegram Hub")
     parser.add_argument("--account", type=str, help="Run only for a specific account name")
@@ -558,7 +632,9 @@ def main():
 
     if args.login:
         try:
-            should_start = asyncio.run(run_qr_onboarding())
+            should_start = asyncio.run(
+                run_qr_onboarding(preset_phones=args.phone, force_direct=args.direct)
+            )
         except KeyboardInterrupt:
             print("\nQR onboarding interrupted.")
             return

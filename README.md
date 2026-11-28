@@ -134,10 +134,12 @@ Instead of cluttering your chat with constant new messages, the entire automatio
 ## 🏃 Running the Bot
 
 ### Connect Accounts via QR Code (Auto-Refresh 24/7)
-To avoid manual 24h `initData` refreshes, connect as many accounts as you want in terminal via Telegram QR login (`Settings → Devices → Link Desktop Device`), then start the daemon:
-```bash
-.venv/bin/python main.py --login
-```
+Connect Telegram accounts once via QR code so `initData` refreshes automatically every ~24h (zero manual pasting):
+- **From Telegram Hub (Recommended on Hosted Panels / VPS):** Start the daemon (`python main.py --daemon`), open your Hub bot, and tap **➕ Add / Update Account** → **📱 QR Code Login**.
+- **From an interactive terminal:**
+  ```bash
+  .venv/bin/python main.py --login
+  ```
 
 ### Run Once (Test Mode)
 To run a single round right now and see the output:
