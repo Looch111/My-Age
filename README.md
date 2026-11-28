@@ -28,6 +28,7 @@ The bot automates every daily interaction available in the My Age Telegram Mini 
 My_Age/
 ├── core/
 │   ├── api.py           # Typed wrapper for all My Age API endpoints
+│   ├── auth.py          # Telethon QR-code onboarding & auto initData refresh
 │   ├── client.py        # HTTP/2 client with stable fingerprints, retries & idempotency
 │   ├── logger.py        # Rich terminal & rotating file logging
 │   ├── notifier.py      # Optional Telegram Bot notifications
@@ -131,6 +132,12 @@ Instead of cluttering your chat with constant new messages, the entire automatio
 ---
 
 ## 🏃 Running the Bot
+
+### Connect Accounts via QR Code (Auto-Refresh 24/7)
+To avoid manual 24h `initData` refreshes, connect as many accounts as you want in terminal via Telegram QR login (`Settings → Devices → Link Desktop Device`), then start the daemon:
+```bash
+.venv/bin/python main.py --login
+```
 
 ### Run Once (Test Mode)
 To run a single round right now and see the output:

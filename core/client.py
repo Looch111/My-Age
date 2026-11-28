@@ -1,15 +1,31 @@
 import asyncio
 import hashlib
-import uuid
 import random
+import re
+import uuid
 from typing import Any, Dict, Optional
+
 import httpx
+
 from core.logger import log
-from core.utils import extract_tg_user_id
+from core.utils import extract_tg_language_code, extract_tg_user_id
+
+try:
+    from curl_cffi.curl import CurlError
+    from curl_cffi.requests import AsyncSession as CurlAsyncSession
+    from curl_cffi.requests.exceptions import RequestException as CurlRequestException
+
+    HAS_CURL_CFFI = True
+except ImportError:  # pragma: no cover
+    CurlError = Exception  # type: ignore[misc, assignment]
+    CurlRequestException = Exception  # type: ignore[misc, assignment]
+    CurlAsyncSession = None  # type: ignore[assignment]
+    HAS_CURL_CFFI = False
 
 
 class MyAgeAPIError(Exception):
     """Custom exception for MyAge API errors."""
+
     def __init__(self, message: str, status_code: Optional[int] = None, data: Optional[Dict] = None):
         super().__init__(message)
         self.status_code = status_code
@@ -18,10 +34,13 @@ class MyAgeAPIError(Exception):
 
 class MyAgeClient:
     """
-    HTTP Client handling authentication, idempotency, retries, and headers for myageapp.xyz.
-    Each account gets a **stable, deterministic** User-Agent derived from its init_data so the
-    same fingerprint is used consistently across restarts — matching how a real browser behaves.
+    HTTP client handling authentication, browser TLS impersonation, Client Hints,
+    idempotency, and retries for myageapp.xyz.
+
+    Each account gets a stable, deterministic User-Agent, Accept-Language, and
+    TLS impersonation profile locked to its Telegram ID and platform.
     """
+
     BASE_URL = "https://myageapp.xyz/api"
 
     # Platform-specific User-Agent pools so x-tg-platform always matches HTTP User-Agent.
@@ -53,6 +72,12 @@ class MyAgeClient:
         "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
     ]
     AGENT_POOL = DESKTOP_AGENTS
+    _ENGLISH_LOCALES = [
+        "en-US,en;q=0.9",
+        "en-GB,en;q=0.9",
+        "en-US,en;q=0.9,en-GB;q=0.8",
+        "en,en-US;q=0.9",
+    ]
 
     @classmethod
     def _pool_for_platform(cls, platform: str) -> list[str]:
@@ -77,8 +102,8 @@ class MyAgeClient:
     @classmethod
     def _deterministic_agent(cls, seed: str, platform: str = "tdesktop") -> str:
         """
-        Picks a user-agent that matches x-tg-platform and stays **stable for the lifetime
-        of an account**. Prefers the invariant numeric Telegram user ID when present in
+        Picks a user-agent that matches x-tg-platform and stays stable for the lifetime
+        of an account. Prefers the invariant numeric Telegram user ID when present in
         init_data so the fingerprint never changes on 24h refreshes.
         """
         pool = cls._pool_for_platform(platform)
@@ -87,6 +112,73 @@ class MyAgeClient:
         h = int(hashlib.sha256(stable_key.encode("utf-8", errors="replace")).hexdigest(), 16)
         return pool[h % len(pool)]
 
+    @classmethod
+    def _impersonate_for_ua(cls, user_agent: str, platform: str = "tdesktop") -> str:
+        """Selects a curl_cffi TLS/HTTP2 impersonation profile matching the declared UA."""
+        ua = (user_agent or "").lower()
+        p = (platform or "tdesktop").lower().strip()
+        if "android" in ua or p == "android":
+            return "chrome131_android"
+        if "iphone" in ua or "ipad" in ua or p == "ios":
+            return "safari18_0_ios"
+        if "firefox/" in ua:
+            return "firefox135"
+        if "edg/" in ua:
+            return "edge101"
+        if "macintosh" in ua and "chrome/" not in ua:
+            return "safari17_0"
+        return "chrome131"
+
+    @classmethod
+    def _client_hint_headers(cls, user_agent: str, platform: str = "tdesktop") -> Dict[str, str]:
+        """
+        Builds matching Chromium Client Hints (Sec-CH-UA*) only when the UA represents
+        Chrome or Edge. Firefox and Safari/iOS WebKit intentionally omit Sec-CH-UA.
+        """
+        ua = user_agent or ""
+        ua_l = ua.lower()
+        if "firefox/" in ua_l or "iphone" in ua_l or "ipad" in ua_l or ("safari/" in ua_l and "chrome/" not in ua_l):
+            return {}
+
+        chrome_match = re.search(r"Chrome/(\d+)", ua)
+        edge_match = re.search(r"Edg/(\d+)", ua)
+        if not chrome_match and not edge_match:
+            return {}
+
+        chrome_ver = chrome_match.group(1) if chrome_match else edge_match.group(1)
+        if edge_match:
+            edge_ver = edge_match.group(1)
+            sec_ch_ua = f'"Chromium";v="{chrome_ver}", "Not=A?Brand";v="24", "Microsoft Edge";v="{edge_ver}"'
+        else:
+            sec_ch_ua = f'"Chromium";v="{chrome_ver}", "Not)A;Brand";v="99", "Google Chrome";v="{chrome_ver}"'
+
+        is_mobile = "?1" if ("mobile" in ua_l or (platform or "").lower() in ("android", "ios")) else "?0"
+        if "android" in ua_l or (platform or "").lower() == "android":
+            os_name = "Android"
+        elif "macintosh" in ua_l or "mac os x" in ua_l:
+            os_name = "macOS"
+        elif "linux" in ua_l or "x11" in ua_l:
+            os_name = "Linux"
+        else:
+            os_name = "Windows"
+
+        return {
+            "sec-ch-ua": sec_ch_ua,
+            "sec-ch-ua-mobile": is_mobile,
+            "sec-ch-ua-platform": f'"{os_name}"',
+        }
+
+    @classmethod
+    def _accept_language_for_account(cls, seed: str, init_data: str) -> str:
+        lang = (extract_tg_language_code(init_data) or "").lower()
+        if lang and not lang.startswith("en"):
+            short = lang.split("-")[0]
+            return f"{lang},{short};q=0.9,en-US;q=0.8,en;q=0.7"
+        uid = extract_tg_user_id(init_data)
+        key = f"lang:{uid}" if uid is not None else f"lang:{seed}"
+        idx = int(hashlib.sha256(key.encode("utf-8", errors="replace")).hexdigest(), 16) % len(cls._ENGLISH_LOCALES)
+        return cls._ENGLISH_LOCALES[idx]
+
     @staticmethod
     def _normalize_proxy_url(proxy: Optional[str]) -> Optional[str]:
         if not proxy:
@@ -94,6 +186,16 @@ class MyAgeClient:
         cleaned = proxy.strip()
         if cleaned.lower().startswith("socks5h://"):
             return "socks5://" + cleaned[len("socks5h://"):]
+        return cleaned
+
+    @staticmethod
+    def _proxy_for_curl(proxy: Optional[str]) -> Optional[str]:
+        """Uses socks5h:// for libcurl so DNS resolves remotely through the proxy (zero DNS leak)."""
+        if not proxy:
+            return None
+        cleaned = proxy.strip()
+        if cleaned.lower().startswith("socks5://"):
+            return "socks5h://" + cleaned[len("socks5://"):]
         return cleaned
 
     def __init__(
@@ -116,40 +218,73 @@ class MyAgeClient:
             self.user_agent = user_agent
         else:
             self.user_agent = self._deterministic_agent(self.init_data or str(random.random()), self.platform)
+
+        self.impersonate = self._impersonate_for_ua(self.user_agent, self.platform)
+        self.accept_language = self._accept_language_for_account(self.user_agent, self.init_data)
+        self.client_hints = self._client_hint_headers(self.user_agent, self.platform)
         self.timeout = timeout
         self.max_retries = max_retries
 
-        self._client: Optional[httpx.AsyncClient] = None
+        self._use_curl_cffi = HAS_CURL_CFFI
+        self._client: Optional[Any] = None
 
-    async def get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
-            transport_kwargs = {}
-            if self.proxy:
-                transport_kwargs["proxy"] = self.proxy
+    def _base_headers(self) -> Dict[str, str]:
+        headers = {
+            "User-Agent": self.user_agent,
+            "Accept": "*/*",
+            "Accept-Language": self.accept_language,
+            "Origin": "https://myageapp.xyz",
+            "Referer": "https://myageapp.xyz/",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+            "x-tg-platform": self.platform,
+        }
+        headers.update(self.client_hints)
+        return headers
 
-            self._client = httpx.AsyncClient(
-                base_url=self.BASE_URL,
-                timeout=httpx.Timeout(self.timeout, connect=15.0),
-                http2=True,
-                headers={
-                    "User-Agent": self.user_agent,
-                    "Accept": "application/json, text/plain, */*",
-                    "Accept-Language": "en-US,en;q=0.9",
-                    "Origin": "https://myageapp.xyz",
-                    "Referer": "https://myageapp.xyz/",
-                    "Sec-Fetch-Dest": "empty",
-                    "Sec-Fetch-Mode": "cors",
-                    "Sec-Fetch-Site": "same-origin",
-                    "x-tg-platform": self.platform,
-                },
-                **transport_kwargs
-            )
+    def _is_session_closed(self) -> bool:
+        if self._client is None:
+            return True
+        if hasattr(self._client, "_closed"):
+            return bool(self._client._closed)
+        if hasattr(self._client, "is_closed"):
+            return bool(self._client.is_closed)
+        return False
+
+    async def get_client(self) -> Any:
+        if self._is_session_closed():
+            if self._use_curl_cffi and CurlAsyncSession is not None:
+                curl_kwargs: Dict[str, Any] = {
+                    "impersonate": self.impersonate,
+                    "timeout": self.timeout,
+                    "headers": self._base_headers(),
+                }
+                if self.proxy:
+                    curl_kwargs["proxy"] = self._proxy_for_curl(self.proxy)
+                self._client = CurlAsyncSession(**curl_kwargs)
+            else:
+                transport_kwargs: Dict[str, Any] = {}
+                if self.proxy:
+                    transport_kwargs["proxy"] = self.proxy
+                self._client = httpx.AsyncClient(
+                    base_url=self.BASE_URL,
+                    timeout=httpx.Timeout(self.timeout, connect=15.0),
+                    http2=True,
+                    headers=self._base_headers(),
+                    **transport_kwargs,
+                )
         return self._client
 
     async def close(self):
-        if self._client and not self._client.is_closed:
-            await self._client.aclose()
-            self._client = None
+        if self._client is not None and not self._is_session_closed():
+            if hasattr(self._client, "aclose"):
+                await self._client.aclose()
+            elif hasattr(self._client, "close"):
+                res = self._client.close()
+                if asyncio.iscoroutine(res):
+                    await res
+        self._client = None
 
     def update_init_data(self, new_init_data: str):
         self.init_data = new_init_data.strip()
@@ -161,22 +296,24 @@ class MyAgeClient:
         method: str,
         path: str,
         body: Optional[Dict[str, Any]] = None,
-        retries: Optional[int] = None
+        retries: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
-        Executes an HTTP request to /api/<path> with required headers, idempotency, and retries.
+        Executes an HTTP request to /api/<path> with browser TLS impersonation,
+        matching Client Hints, idempotency, and retries.
         """
         if not path.startswith("/"):
             path = "/" + path
 
         max_attempts = retries if retries is not None else self.max_retries
+        upper_method = method.upper()
+        full_url = f"{self.BASE_URL}{path}"
 
-        headers = {
+        headers: Dict[str, str] = {
             "authorization": f"tma {self.init_data}",
             "x-tg-platform": self.platform,
         }
-
-        if method.upper() == "POST":
+        if upper_method == "POST":
             headers["content-type"] = "application/json"
             headers["idempotency-key"] = str(uuid.uuid4())
 
@@ -184,17 +321,18 @@ class MyAgeClient:
             try:
                 client = await self.get_client()
                 resp = await client.request(
-                    method=method.upper(),
-                    url=path,
+                    method=upper_method,
+                    url=full_url,
                     headers=headers,
-                    json=body if method.upper() == "POST" else None,
+                    json=body if upper_method == "POST" else None,
                 )
+                status_code = int(resp.status_code)
 
                 # Check if Cloudflare or backend returned 5xx / 429
-                if resp.status_code in (429, 502, 503, 504):
+                if status_code in (429, 502, 503, 504):
                     if attempt < max_attempts:
                         wait = (attempt * 2) + random.uniform(0.5, 1.5)
-                        log.warning(f"Request {method} {path} returned {resp.status_code}. Retrying in {wait:.1f}s...")
+                        log.warning(f"Request {upper_method} {path} returned {status_code}. Retrying in {wait:.1f}s...")
                         await asyncio.sleep(wait)
                         continue
 
@@ -203,21 +341,19 @@ class MyAgeClient:
                 except Exception:
                     data = {"raw": resp.text}
 
-                if resp.status_code == 401:
+                if status_code == 401:
                     err_msg = data.get("error", "Unauthorized / Session Expired")
                     log.error(f"Auth Failure on {path}: {err_msg}")
                     raise MyAgeAPIError(f"Session Expired: {err_msg}", status_code=401, data=data)
 
-                if not resp.is_success:
-                    err_msg = data.get("error", f"HTTP {resp.status_code} Error")
-                    raise MyAgeAPIError(err_msg, status_code=resp.status_code, data=data)
+                if not (200 <= status_code < 300):
+                    err_msg = data.get("error", f"HTTP {status_code} Error")
+                    raise MyAgeAPIError(err_msg, status_code=status_code, data=data)
 
                 return data
 
-            except (httpx.TimeoutException, httpx.TransportError) as e:
-                # Reset connection pool on transport/HTTP2 protocol errors before retry
-                if isinstance(e, httpx.TransportError):
-                    await self.close()
+            except (httpx.TimeoutException, httpx.TransportError, CurlRequestException, CurlError) as e:
+                await self.close()
                 if attempt < max_attempts:
                     wait = (attempt * 2) + random.uniform(1.0, 2.0)
                     log.warning(f"Network error on {path} ({e.__class__.__name__}). Retrying in {wait:.1f}s...")
@@ -231,5 +367,4 @@ class MyAgeClient:
             except Exception as e:
                 raise MyAgeAPIError(f"Unexpected error making request to {path}: {e}")
 
-        raise MyAgeAPIError(f"Failed {method} {path} after {max_attempts} attempts.")
-
+        raise MyAgeAPIError(f"Failed {upper_method} {path} after {max_attempts} attempts.")

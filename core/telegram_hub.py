@@ -14,6 +14,7 @@ from core.utils import (
     atomic_write_json,
     extract_init_data_from_url,
     extract_tg_user_id,
+    init_data_age_seconds,
     load_proxy_pool,
     normalize_proxy_url,
     pick_unused_proxy,
@@ -47,6 +48,7 @@ class TelegramHub:
 
         self.is_running_cycle: bool = False
         self.daemon_paused: bool = False
+        self.is_in_quiet_hours: bool = False
         self.next_run_timestamp: Optional[float] = None
         self.account_summaries: Dict[str, Dict[str, Any]] = {}
 
@@ -106,17 +108,24 @@ class TelegramHub:
         atomic_write_json(self.CONFIG_FILE, cfg)
 
     def record_account_result(self, account_name: str, res: Dict[str, Any]):
-        st = res.get("stats", {})
-        self.account_summaries[account_name] = {
-            "final_points": res.get("final_points"),
-            "daily_claimed": bool(st.get("daily_claimed") or st.get("daily_reward", 0) > 0),
-            "streak_day": st.get("streak_day", 1),
-            "vault_claimed": st.get("vault_claimed", 0) > 0,
-            "spins": st.get("spins_count", 0),
-            "hunt_found": st.get("hunt_found", 0),
-            "hunt_total": st.get("hunt_total", 10),
-            "boss_status": st.get("boss_status", "Standby"),
-        }
+        if res.get("success"):
+            st = res.get("stats", {})
+            self.account_summaries[account_name] = {
+                "final_points": res.get("final_points"),
+                "daily_claimed": bool(st.get("daily_claimed") or st.get("daily_reward", 0) > 0),
+                "streak_day": st.get("streak_day", 1),
+                "vault_claimed": st.get("vault_claimed", 0) > 0,
+                "spins": st.get("spins_count", 0),
+                "hunt_found": st.get("hunt_found", 0),
+                "hunt_total": st.get("hunt_total", 10),
+                "boss_status": st.get("boss_status", "Standby"),
+                "last_error": None,
+            }
+        else:
+            prev = dict(self.account_summaries.get(account_name) or {})
+            err = str(res.get("error") or "Cycle failed").strip()
+            prev["last_error"] = err[:140] + ("..." if len(err) > 140 else "")
+            self.account_summaries[account_name] = prev
 
     def _record_session_snapshot(self, account_name: str, session_resp: Dict[str, Any]):
         u = session_resp.get("user", {})
@@ -152,7 +161,14 @@ class TelegramHub:
             data = resp.json()
             if not data.get("ok"):
                 desc = str(data.get("description") or f"HTTP {resp.status_code}")
-                if "message is not modified" not in desc.lower():
+                desc_l = desc.lower()
+                if "message is not modified" in desc_l:
+                    pass
+                elif method in ("editMessageText", "deleteMessage") and any(
+                    tok in desc_l for tok in ("not found", "message_id_invalid", "can't be edited")
+                ):
+                    log.debug(f"Telegram API {method} stale message cleanup: {desc}")
+                else:
                     log.warning(f"Telegram API {method} error: {desc}")
                 return False, None, desc
             return True, data.get("result"), ""
@@ -215,7 +231,11 @@ class TelegramHub:
         status_icon = (
             "⏸️ Paused"
             if self.daemon_paused
-            else ("🔄 Running Cycle..." if self.is_running_cycle else "🟢 24/7 Active")
+            else (
+                "🔄 Running Cycle..."
+                if self.is_running_cycle
+                else ("😴 Quiet Hours" if self.is_in_quiet_hours else "🟢 24/7 Active")
+            )
         )
 
         lines = [
@@ -235,7 +255,7 @@ class TelegramHub:
             points = summary.get("final_points")
             points_str = f"{points:,} AGE" if isinstance(points, int) else "Waiting for run..."
 
-            if summary:
+            if summary and "final_points" in summary:
                 day = summary.get("streak_day", 1)
                 streak_str = f"Day {day}/7 ({'Claimed ✅' if summary.get('daily_claimed') else 'Ready'})"
                 vault_str = "Claimed ✅" if summary.get("vault_claimed") else "Accumulating..."
@@ -252,14 +272,34 @@ class TelegramHub:
             proxy_val = acc.get("proxy")
             proxy_str = f"🌐 {html.escape(proxy_val.split('@')[-1])}" if proxy_val else "Direct (No Proxy)"
 
+            has_telethon = bool((acc.get("telethon") or {}).get("session_str"))
+            age_secs = init_data_age_seconds(acc.get("init_data", ""))
+            if age_secs is None:
+                auth_str = "🔴 No initData" + (" (Auto-Refresh Ready)" if has_telethon else "")
+            else:
+                rem_hours = max(0.0, 24.0 - (age_secs / 3600.0))
+                if rem_hours <= 0.0:
+                    auth_str = (
+                        "🟡 Expired — Auto-Refresh on next run"
+                        if has_telethon
+                        else "🔴 Expired — paste initData or run --login"
+                    )
+                elif has_telethon:
+                    auth_str = f"🟢 Auto-Refresh ({rem_hours:.1f}h TTL left)"
+                else:
+                    auth_str = f"🟡 Manual initData ({rem_hours:.1f}h left)"
+
             disabled_tag = " <i>(Disabled)</i>" if not acc.get("enabled", True) else ""
             lines.append(f"👤 <b>{safe_name}</b>" + (f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else "") + disabled_tag)
             lines.append(f"├ 💰 <b>Balance:</b> <code>{points_str}</code>")
+            lines.append(f"├ 🔐 <b>Session:</b> {auth_str}")
             lines.append(f"├ 📅 <b>Daily Streak:</b> {streak_str}")
             lines.append(f"├ 🏦 <b>Vault Drip:</b> {vault_str}")
             lines.append(f"├ ⏳ <b>Hourglass Codes:</b> {codes_str}")
             lines.append(f"├ 🎰 <b>Spins:</b> {spins_str}")
             lines.append(f"├ ⚔️ <b>Boss Status:</b> {boss_str}")
+            if summary.get("last_error"):
+                lines.append(f"├ ⚠️ <b>Last Error:</b> <code>{html.escape(summary['last_error'])}</code>")
             lines.append(f"└ 🌐 <b>Network:</b> {proxy_str}\n")
 
         if not accounts:
@@ -345,7 +385,10 @@ class TelegramHub:
                 {"text": f"Time Tower: {icon(s.get('auto_tower', False))}", "callback_data": "tog:auto_tower"},
                 {"text": f"Boss Raids: {icon(s.get('auto_boss', True))}", "callback_data": "tog:auto_boss"},
             ],
-            [{"text": proxy_label, "callback_data": "view_proxy"}],
+            [
+                {"text": f"Auto-Join TG: {icon(s.get('auto_join_channels', False))}", "callback_data": "tog:auto_join_channels"},
+                {"text": proxy_label, "callback_data": "view_proxy"},
+            ],
             [
                 {"text": "🗑️ Remove Account", "callback_data": "view_confirm_delete"},
                 {"text": "◀ Back to Hub", "callback_data": "view_main"},
@@ -587,7 +630,8 @@ class TelegramHub:
             _, acc = self._get_selected_account(cfg)
             if acc:
                 settings = acc.setdefault("settings", {})
-                current_val = settings.get(key, True if key != "auto_tower" else False)
+                default_val = False if key in ("auto_tower", "auto_join_channels") else True
+                current_val = settings.get(key, default_val)
                 settings[key] = not current_val
                 self.save_config(cfg)
                 await self.answer_callback_query(cb_id, f"Toggled {key}!")
@@ -809,8 +853,7 @@ class TelegramHub:
                     worker = AccountWorker(acc, full_config=cfg, config_file=self.CONFIG_FILE)
                     res = await worker.run_cycle()
                     await worker.close()
-                    if res.get("success"):
-                        self.record_account_result(acc.get("name", "Account"), res)
+                    self.record_account_result(acc.get("name", "Account"), res)
         except Exception as e:
             log.error(f"Error during manual run trigger: {e}")
         finally:

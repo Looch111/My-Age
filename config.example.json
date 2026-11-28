@@ -2,6 +2,12 @@
   "accounts": [],
   "intervals": {
     "routine_check_interval_seconds": 14400,
-    "vault_boss_check_interval_seconds": 1800
+    "vault_boss_check_interval_seconds": 1800,
+    "account_delay_min_seconds": 45.0,
+    "account_delay_max_seconds": 135.0,
+    "quiet_hours_enabled": true,
+    "quiet_hours_start": "00:00",
+    "quiet_hours_end": "06:00",
+    "quiet_hours_tz_offset": 1
   }
 }

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import urllib.parse
 from typing import Any, Dict, Optional, Tuple
 
@@ -47,6 +48,52 @@ def extract_tg_user_id(init_data: str) -> Optional[int]:
     except Exception:
         pass
     return None
+
+
+def extract_init_data_auth_date(init_data: str) -> Optional[int]:
+    """Extracts the Unix timestamp auth_date embedded in Telegram initData, if present."""
+    if not init_data:
+        return None
+    try:
+        params = urllib.parse.parse_qs(init_data)
+        raw_ts = params.get("auth_date", [None])[0]
+        if raw_ts is not None:
+            return int(raw_ts)
+    except Exception:
+        pass
+    return None
+
+
+def extract_tg_language_code(init_data: str) -> Optional[str]:
+    """Extracts the Telegram user's language_code from initData, if present."""
+    if not init_data:
+        return None
+    try:
+        params = urllib.parse.parse_qs(init_data)
+        user_raw = params.get("user", [None])[0]
+        if user_raw:
+            lang = (json.loads(user_raw) or {}).get("language_code")
+            return str(lang).strip() if lang else None
+    except Exception:
+        pass
+    return None
+
+
+def init_data_age_seconds(init_data: str, now_ts: Optional[float] = None) -> Optional[float]:
+    """Returns age of initData in seconds relative to now_ts, or None if auth_date is missing."""
+    auth_date = extract_init_data_auth_date(init_data)
+    if auth_date is None:
+        return None
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    return max(0.0, ref_now - float(auth_date))
+
+
+def normalize_phone(raw_phone: Optional[str]) -> str:
+    """Normalizes a phone string into '+<digits>' format, or '' if no digits exist."""
+    if not raw_phone:
+        return ""
+    digits = re.sub(r"\D", "", str(raw_phone))
+    return f"+{digits}" if digits else ""
 
 
 def _atomic_write_text(path: str, content: str) -> None:
@@ -296,12 +343,77 @@ def default_account_settings() -> Dict[str, Any]:
         "auto_story": True,
         "auto_tag": True,
         "auto_bio": True,
+        "auto_join_channels": False,
         "boss_min_charges": 10,
         "auto_tower": False,
         "tower_stake": 1000,
         "tower_target_floor": 1,
         "tower_mode": "normal",
     }
+
+
+def load_cooldowns(cooldown_file: str = "sessions/cooldowns.json") -> Dict[str, Dict[str, Any]]:
+    """Loads persisted per-account cooldown timestamps."""
+    if not os.path.exists(cooldown_file):
+        return {}
+    try:
+        with open(cooldown_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def is_in_cooldown(
+    account_key: str,
+    action_key: str,
+    now_ts: Optional[float] = None,
+    cooldown_file: str = "sessions/cooldowns.json",
+) -> bool:
+    """Returns True if action_key for account_key is still within an active cooldown."""
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    data = load_cooldowns(cooldown_file)
+    entry = (data.get(str(account_key)) or {}).get(action_key)
+    if isinstance(entry, dict):
+        until = entry.get("until", 0)
+    else:
+        until = entry or 0
+    try:
+        return float(until) > ref_now
+    except (TypeError, ValueError):
+        return False
+
+
+def get_cooldown_entry(
+    account_key: str,
+    action_key: str,
+    cooldown_file: str = "sessions/cooldowns.json",
+) -> Any:
+    """Returns raw stored cooldown entry for inspection (e.g. checking failed token hash)."""
+    data = load_cooldowns(cooldown_file)
+    return (data.get(str(account_key)) or {}).get(action_key)
+
+
+def set_cooldown(
+    account_key: str,
+    action_key: str,
+    ttl_seconds: float,
+    meta: Optional[Dict[str, Any]] = None,
+    now_ts: Optional[float] = None,
+    cooldown_file: str = "sessions/cooldowns.json",
+) -> None:
+    """Sets or clears (if ttl_seconds <= 0) a persistent cooldown entry."""
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    data = load_cooldowns(cooldown_file)
+    acct = data.setdefault(str(account_key), {})
+    if ttl_seconds <= 0:
+        acct.pop(action_key, None)
+    else:
+        payload: Dict[str, Any] = {"until": ref_now + float(ttl_seconds)}
+        if meta:
+            payload.update(meta)
+        acct[action_key] = payload
+    atomic_write_json(cooldown_file, data)
 
 
 def upsert_account_record(
@@ -313,15 +425,24 @@ def upsert_account_record(
     user_agent: Optional[str] = None,
     auto_assign_proxy: bool = True,
     platform: Optional[str] = None,
+    telethon_cfg: Optional[Dict[str, Any]] = None,
 ) -> int:
     """Updates an existing account (by index or Telegram user ID) or appends a new account."""
     accounts = config.setdefault("accounts", [])
     target_uid = extract_tg_user_id(init_data) if init_data else None
+    if target_uid is None and telethon_cfg and telethon_cfg.get("tg_id") is not None:
+        try:
+            target_uid = int(telethon_cfg["tg_id"])
+        except (TypeError, ValueError):
+            target_uid = None
 
     matched_idx = link_idx
     if matched_idx is None and target_uid is not None:
         for i, existing in enumerate(accounts):
-            if extract_tg_user_id(existing.get("init_data", "")) == target_uid:
+            existing_uid = extract_tg_user_id(existing.get("init_data", ""))
+            if existing_uid is None:
+                existing_uid = (existing.get("telethon") or {}).get("tg_id")
+            if existing_uid == target_uid:
                 matched_idx = i
                 break
 
@@ -331,10 +452,18 @@ def upsert_account_record(
         acc = accounts[matched_idx]
         if init_data:
             acc["init_data"] = init_data
+        if name and (not acc.get("name") or str(acc.get("name", "")).startswith("Account #")):
+            acc["name"] = name
         if platform:
             acc["platform"] = platform
         elif not acc.get("platform"):
             acc["platform"] = "tdesktop"
+        if telethon_cfg:
+            merged_tg = dict(acc.get("telethon") or {})
+            for k, v in telethon_cfg.items():
+                if v is not None:
+                    merged_tg[k] = v
+            acc["telethon"] = merged_tg
         if norm_proxy:
             acc["proxy"] = norm_proxy
         elif auto_assign_proxy and not acc.get("proxy"):
@@ -355,5 +484,9 @@ def upsert_account_record(
     }
     if user_agent:
         new_acc["user_agent"] = user_agent
+    if telethon_cfg:
+        clean_tg = {k: v for k, v in telethon_cfg.items() if v is not None}
+        if clean_tg:
+            new_acc["telethon"] = clean_tg
     accounts.append(new_acc)
     return len(accounts) - 1

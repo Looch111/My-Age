@@ -1,11 +1,23 @@
 import asyncio
+import hashlib
+import json
+import os
 import random
 from typing import Any, Dict, Optional
 from core.client import MyAgeClient, MyAgeAPIError
 from core.api import MyAgeAPI
+from core.auth import TelethonAuth, resolve_telethon_app_creds
 from core.notifier import TelegramNotifier
 from core.logger import log
-from core.utils import normalize_proxy_url
+from core.utils import (
+    atomic_write_json,
+    extract_tg_user_id,
+    get_cooldown_entry,
+    init_data_age_seconds,
+    is_in_cooldown,
+    normalize_proxy_url,
+    set_cooldown,
+)
 
 
 class AccountWorker:
@@ -18,10 +30,12 @@ class AccountWorker:
         notifier: Optional[TelegramNotifier] = None,
         full_config: Optional[Dict[str, Any]] = None,
         config_file: str = "config.json",
+        cooldown_file: str = "sessions/cooldowns.json",
     ):
         self.config = account_config
         self.full_config = full_config
         self.config_file = config_file
+        self.cooldown_file = cooldown_file
         self.name = account_config.get("name", "Account")
         self.notifier = notifier
 
@@ -39,6 +53,7 @@ class AccountWorker:
         self.auto_story = self.settings.get("auto_story", True)
         self.auto_tag = self.settings.get("auto_tag", True)
         self.auto_bio = self.settings.get("auto_bio", True)
+        self.auto_join_channels = self.settings.get("auto_join_channels", False)
         self.boss_min_charges = self.settings.get("boss_min_charges", 10)
         self.auto_tower = self.settings.get("auto_tower", False)
         self.tower_stake = self.settings.get("tower_stake", 1000)
@@ -46,14 +61,31 @@ class AccountWorker:
         self.tower_mode = self.settings.get("tower_mode", "normal")
 
         normalized_proxy = normalize_proxy_url(account_config.get("proxy"))
+        platform = account_config.get("platform", "tdesktop")
+
+        telethon_cfg = account_config.get("telethon") or {}
+        api_id, api_hash = resolve_telethon_app_creds(full_config, account_config)
+        self.telethon = TelethonAuth(
+            api_id=api_id,
+            api_hash=api_hash,
+            session_str=telethon_cfg.get("session_str"),
+            session_file=telethon_cfg.get("session_file"),
+            phone=telethon_cfg.get("phone"),
+            proxy=normalized_proxy,
+            platform=platform,
+            use_proxy=telethon_cfg.get("use_proxy", True),
+        )
+
         init_data = account_config.get("init_data", "")
         self.client = MyAgeClient(
             init_data=init_data,
-            platform=account_config.get("platform", "tdesktop"),
+            platform=platform,
             proxy=normalized_proxy,
             user_agent=account_config.get("user_agent")
         )
         self.api = MyAgeAPI(self.client)
+        uid = extract_tg_user_id(self.client.init_data) or telethon_cfg.get("tg_id")
+        self._acct_key = f"tg:{uid}" if uid is not None else f"name:{self.name}"
 
     @staticmethod
     def _format_wheel_reward(result: Dict[str, Any], fallback_state: Dict[str, Any]) -> str:
@@ -70,6 +102,7 @@ class AccountWorker:
         state: Optional[Dict[str, Any]],
         claim_fn,
         missing_hint: str,
+        cooldown_key: Optional[str] = None,
     ) -> int:
         """Claims daily profile bonuses (Name Tag or Link-in-Bio) if eligible and not paid today."""
         if not state or state.get("daily", 0) <= 0:
@@ -77,25 +110,113 @@ class AccountWorker:
         if state.get("paidToday"):
             log.info(f"[{self.name}] {label} already paid today (Streak: {state.get('streak', 1)}d).")
             return 0
+        if cooldown_key and is_in_cooldown(self._acct_key, cooldown_key, cooldown_file=self.cooldown_file):
+            log.debug(f"[{self.name}] {label} in 20h cooldown after prior 400 response. Skipping.")
+            return 0
 
         try:
             res = await claim_fn()
             reward = res.get("reward", state.get("daily", 0))
             streak = res.get("streak", 1)
+            if cooldown_key:
+                set_cooldown(self._acct_key, cooldown_key, 0, cooldown_file=self.cooldown_file)
             log.info(f"[{self.name}] ✅ {label} claimed! -> +{reward:,} AGE (Streak: {streak}d)")
             return reward
         except MyAgeAPIError as e:
             if e.status_code == 400:
                 log.info(f"[{self.name}] {label} skipped: {e} ({missing_hint})")
+                if cooldown_key:
+                    set_cooldown(self._acct_key, cooldown_key, 20 * 3600, cooldown_file=self.cooldown_file)
             else:
                 log.warning(f"[{self.name}] {label} check failed: {e}")
             return 0
 
-    async def ensure_valid_auth(self) -> bool:
-        """Checks that init_data is present."""
-        if not self.client.init_data:
-            log.error(f"[{self.name}] No init_data configured. Add/update it via @looch11_bot or config.json.")
+    def _persist_refreshed_init_data(self, fresh_data: str) -> None:
+        """Atomically writes refreshed init_data back to config.json so it survives restarts."""
+        self.config["init_data"] = fresh_data
+        if not self.config_file or not os.path.exists(self.config_file):
+            return
+        try:
+            with open(self.config_file, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            target_uid = extract_tg_user_id(fresh_data)
+            acc_session = (self.config.get("telethon") or {}).get("session_str")
+            updated = False
+            for acc in cfg.get("accounts", []):
+                existing_uid = extract_tg_user_id(acc.get("init_data", "")) or (acc.get("telethon") or {}).get("tg_id")
+                same_uid = target_uid is not None and existing_uid == target_uid
+                same_session = acc_session and (acc.get("telethon") or {}).get("session_str") == acc_session
+                if same_uid or same_session or acc.get("name") == self.name:
+                    acc["init_data"] = fresh_data
+                    updated = True
+                    break
+            if updated:
+                atomic_write_json(self.config_file, cfg)
+        except Exception as e:
+            log.debug(f"[{self.name}] Could not persist refreshed init_data: {e}")
+
+    async def _refresh_init_data_via_telethon(self) -> bool:
+        """Requests fresh initData from @MyAgeApp WebView via saved Telethon StringSession."""
+        if not self.telethon.is_configured:
             return False
+        fresh_data = await self.telethon.get_fresh_init_data()
+        if not fresh_data:
+            return False
+        self.client.update_init_data(fresh_data)
+        self._persist_refreshed_init_data(fresh_data)
+        return True
+
+    async def _notify_auth_issue(self, reason: str) -> None:
+        if self.notifier and self.notifier.enabled:
+            await self.notifier.send_message(
+                f"⚠️ <b>Auth Alert — {self.name}</b>\n{reason}"
+            )
+
+    def _init_fingerprint(self) -> str:
+        raw = self.client.init_data or ""
+        return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16] if raw else "empty"
+
+    def _is_auth_paused(self) -> bool:
+        entry = get_cooldown_entry(self._acct_key, "auth_paused", cooldown_file=self.cooldown_file)
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("fp") != self._init_fingerprint():
+            return False
+        return is_in_cooldown(self._acct_key, "auth_paused", cooldown_file=self.cooldown_file)
+
+    async def ensure_valid_auth(self) -> bool:
+        """Ensures init_data is present and proactively refreshes before 24h expiry."""
+        intervals = (self.full_config or {}).get("intervals") or {}
+        refresh_after = float(intervals.get("init_data_refresh_seconds", 72000))  # 20h default
+
+        if self._is_auth_paused() and not self.telethon.is_configured:
+            log.info(f"[{self.name}] Auth paused (expired manual initData); waiting for --login or new initData.")
+            return False
+
+        if not self.client.init_data:
+            if await self._refresh_init_data_via_telethon():
+                set_cooldown(self._acct_key, "auth_paused", 0, cooldown_file=self.cooldown_file)
+                return True
+            msg = "No valid initData or Telethon session. Link via 'python main.py --login' or Telegram Hub."
+            log.error(f"[{self.name}] {msg}")
+            set_cooldown(
+                self._acct_key,
+                "auth_paused",
+                12 * 3600,
+                meta={"fp": self._init_fingerprint()},
+                cooldown_file=self.cooldown_file,
+            )
+            await self._notify_auth_issue(msg)
+            return False
+
+        age_secs = init_data_age_seconds(self.client.init_data)
+        if age_secs is not None and age_secs >= refresh_after and self.telethon.is_configured:
+            log.info(
+                f"[{self.name}] initData is {age_secs / 3600:.1f}h old (>= {refresh_after / 3600:.0f}h); "
+                "proactively refreshing via Telethon..."
+            )
+            if not await self._refresh_init_data_via_telethon():
+                log.warning(f"[{self.name}] Proactive Telethon refresh failed; will attempt current token.")
         return True
 
     @staticmethod
@@ -179,9 +300,10 @@ class AccountWorker:
     async def _run_hunt(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         found = stats["hunt_found"]
         total = stats["hunt_total"]
-        spots = session_resp.get("hunt", {}).get("spots", [])
+        spots = list(session_resp.get("hunt", {}).get("spots", []))
         log.info(f"[{self.name}] ⏳ Hourglass Hunt Progress: {found}/{total} codes found.")
         if spots:
+            random.shuffle(spots)
             log.info(f"[{self.name}] ⏳ Found {len(spots)} active hidden hourglasses today: {spots}")
             for spot in spots:
                 try:
@@ -189,14 +311,14 @@ class AccountWorker:
                     code = code_res.get("code")
                     if code:
                         log.info(f"[{self.name}] Found secret code '{code}' at spot '{spot}'. Redeeming...")
-                        await asyncio.sleep(random.uniform(1.2, 2.5))
+                        await asyncio.sleep(random.uniform(2.0, 4.5))
                         await self.api.redeem_code(code)
                         stats["codes_redeemed"] += 1
                         stats["hunt_found"] += 1
                         log.info(f"[{self.name}] 🎉 Code redeemed successfully!")
                 except MyAgeAPIError as e:
                     log.debug(f"[{self.name}] Hunt spot '{spot}' error: {e}")
-                await asyncio.sleep(random.uniform(1.5, 3.5))
+                await asyncio.sleep(random.uniform(1.8, 4.0))
         elif found >= total:
             log.info(f"[{self.name}] 🏆 All {total}/{total} secret codes have been collected! Secret gifts unlocked.")
         else:
@@ -227,32 +349,72 @@ class AccountWorker:
         except MyAgeAPIError as e:
             log.warning(f"[{self.name}] Boss attack note: {e}")
 
-    async def _run_tasks(self, _session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
+    @staticmethod
+    def _classify_task(task: Dict[str, Any], x_linked: bool) -> str:
+        """Maps a task object to the real web UI's actionable quest state."""
+        if task.get("claimed") or task.get("done"):
+            return "skip"
+        if (task.get("waitLeftMs") or 0) > 0:
+            return "skip"
+        kind = task.get("kind")
+        if kind in ("upload", "kyc", "proof"):
+            return "skip"
+        if kind == "x_follow" and not x_linked:
+            return "skip"
+        if kind == "offer":
+            offer_state = (task.get("offer") or {}).get("state", "play")
+            return "offer" if offer_state == "play" else "skip"
+        if kind == "drama":
+            return "drama"
+        if kind == "channel":
+            return "channel"
+        return "claim"
+
+    async def _run_tasks(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         try:
             tasks_data = await self.api.get_tasks()
             tasks_list = tasks_data.get("tasks", [])
-            claimable = [t for t in tasks_list if not t.get("claimed") and not t.get("done") and t.get("kind") not in ("upload", "kyc")]
-            if claimable:
-                log.info(f"[{self.name}] Found {len(claimable)} claimable quests...")
-                for task in claimable:
+            x_linked = bool((session_resp.get("x") or {}).get("linked"))
+            actionable = []
+            for task in tasks_list:
+                mode = self._classify_task(task, x_linked)
+                if mode != "skip":
+                    actionable.append((mode, task))
+
+            if actionable:
+                random.shuffle(actionable)
+                log.info(f"[{self.name}] Found {len(actionable)} actionable quests...")
+                for mode, task in actionable:
                     t_id = task.get("id")
                     t_title = task.get("title", t_id)
-                    t_kind = task.get("kind")
-                    req_presses = task.get("pressesRequired", 1) or 1
-                    done_presses = task.get("presses", 0) or 0
-                    needed_presses = max(1, req_presses - done_presses)
+
+                    if mode == "channel":
+                        ch_key = f"channel:{t_id}"
+                        if is_in_cooldown(self._acct_key, ch_key, cooldown_file=self.cooldown_file):
+                            log.debug(f"[{self.name}] Channel task '{t_title}' in 24h verify cooldown. Skipping.")
+                            continue
+                        if self.auto_join_channels and self.telethon.is_configured and task.get("url"):
+                            log.info(f"[{self.name}] Joining channel for task '{t_title}'...")
+                            if await self.telethon.join_channel(task["url"]):
+                                await asyncio.sleep(random.uniform(3.0, 6.0))
+                        elif not self.auto_join_channels:
+                            log.debug(f"[{self.name}] Checking channel task '{t_title}' once (auto_join_channels=False).")
 
                     try:
-                        if t_kind == "channel" and task.get("url"):
-                            log.info(f"[{self.name}] Attempting channel task '{t_title}' ({task.get('url')})...")
-                        elif t_kind in ("offer", "game"):
+                        if mode == "offer":
                             log.info(f"[{self.name}] Activating game quest: {t_title}...")
                             await self.api.claim_task(t_id, action="play")
-                            await asyncio.sleep(random.uniform(2.0, 3.8))
-                        elif t_kind == "drama":
+                            await asyncio.sleep(random.uniform(2.0, 4.0))
+                            continue
+
+                        if mode == "drama" and not task.get("opened"):
                             log.info(f"[{self.name}] Watching drama quest: {t_title}...")
                             await self.api.claim_task(t_id, action="watch")
-                            await asyncio.sleep(random.uniform(2.0, 3.8))
+                            await asyncio.sleep(random.uniform(4.0, 7.5))
+
+                        req_presses = task.get("pressesRequired", 1) or 1
+                        done_presses = task.get("presses", 0) or 0
+                        needed_presses = max(1, req_presses - done_presses)
 
                         completed = False
                         for p in range(needed_presses):
@@ -269,12 +431,16 @@ class AccountWorker:
                                 completed = True
                                 log.info(f"[{self.name}] ✅ Task completed: {t_title}")
                                 break
-                            await asyncio.sleep(random.uniform(1.5, 3.2))
+                            await asyncio.sleep(random.uniform(2.5, 4.8))
 
                         if not completed:
-                            log.warning(f"[{self.name}] Task '{t_title}' not yet verified/completed by server.")
+                            log.info(f"[{self.name}] Task '{t_title}' awaiting verification.")
+                            if mode == "channel":
+                                set_cooldown(self._acct_key, f"channel:{t_id}", 86400, cooldown_file=self.cooldown_file)
                     except MyAgeAPIError as e:
                         log.warning(f"[{self.name}] Task '{t_title}' note: {e}")
+                        if mode == "channel":
+                            set_cooldown(self._acct_key, f"channel:{t_id}", 86400, cooldown_file=self.cooldown_file)
                     await asyncio.sleep(random.uniform(2.0, 4.5))
         except MyAgeAPIError as e:
             log.warning(f"[{self.name}] Error loading tasks: {e}")
@@ -285,6 +451,7 @@ class AccountWorker:
             ach_list = ach_data.get("list", [])
             ready_ach = [a for a in ach_list if (a.get("done") or a.get("ready")) and not a.get("claimed")]
             if ready_ach:
+                random.shuffle(ready_ach)
                 log.info(f"[{self.name}] Found {len(ready_ach)} achievements ready to claim!")
                 for ach in ready_ach:
                     k = ach.get("key")
@@ -301,7 +468,8 @@ class AccountWorker:
     async def _run_votes(self, _session_resp: Dict[str, Any], _stats: Dict[str, Any]) -> None:
         try:
             votes_data = await self.api.get_votes()
-            open_votes = votes_data.get("votes", [])
+            open_votes = list(votes_data.get("votes", []))
+            random.shuffle(open_votes)
             for v in open_votes:
                 if not v.get("voted") and v.get("status") == "open":
                     v_id = v.get("id")
@@ -325,6 +493,7 @@ class AccountWorker:
                 state=tag_state,
                 claim_fn=self.api.check_tag,
                 missing_hint=f"Put '{tag_emoji}' in your Telegram display name",
+                cooldown_key="profile_tag",
             )
             await asyncio.sleep(random.uniform(1.2, 2.5))
 
@@ -334,6 +503,7 @@ class AccountWorker:
                 state=session_resp.get("bio"),
                 claim_fn=self.api.check_bio,
                 missing_hint="Put your My Age referral link in your Telegram bio",
+                cooldown_key="profile_bio",
             )
             await asyncio.sleep(random.uniform(1.2, 2.5))
 
@@ -346,7 +516,7 @@ class AccountWorker:
                 except Exception:
                     pass
             x_state = session_resp.get("xShare") or {}
-            if x_state and not x_state.get("done"):
+            if x_state and not x_state.get("done") and x_state.get("reward", 0) > 0:
                 try:
                     x_res = await self.api.claim_story("x")
                     if x_res.get("reward", 0) > 0:
@@ -365,14 +535,38 @@ class AccountWorker:
 
         try:
             session_resp = await self.api.get_session()
+            set_cooldown(self._acct_key, "auth_paused", 0, cooldown_file=self.cooldown_file)
         except MyAgeAPIError as e:
-            if e.status_code == 401:
-                log.error(
-                    f"[{self.name}] Session expired (~24h TTL). Paste fresh initData via 'Add / Update Account' in Telegram."
+            if e.status_code == 401 and self.telethon.is_configured:
+                log.warning(f"[{self.name}] Session expired (401). Auto-refreshing initData via Telethon...")
+                if await self._refresh_init_data_via_telethon():
+                    try:
+                        session_resp = await self.api.get_session()
+                        set_cooldown(self._acct_key, "auth_paused", 0, cooldown_file=self.cooldown_file)
+                    except MyAgeAPIError as retry_err:
+                        log.error(f"[{self.name}] Session check failed after refresh: {retry_err}")
+                        await self._notify_auth_issue(f"Session check failed after Telethon refresh: {retry_err}")
+                        return {"success": False, "error": str(retry_err)}
+                else:
+                    msg = "Session expired (~24h TTL) and Telethon auto-refresh failed. Re-link via 'python main.py --login'."
+                    log.error(f"[{self.name}] {msg}")
+                    await self._notify_auth_issue(msg)
+                    return {"success": False, "error": "Session expired"}
+            elif e.status_code == 401:
+                msg = "Session expired (~24h TTL). Link QR via 'python main.py --login' or paste fresh initData."
+                log.error(f"[{self.name}] {msg}")
+                set_cooldown(
+                    self._acct_key,
+                    "auth_paused",
+                    12 * 3600,
+                    meta={"fp": self._init_fingerprint()},
+                    cooldown_file=self.cooldown_file,
                 )
+                await self._notify_auth_issue(msg)
+                return {"success": False, "error": str(e)}
             else:
                 log.error(f"[{self.name}] Error loading session: {e}")
-            return {"success": False, "error": str(e)}
+                return {"success": False, "error": str(e)}
 
         user = session_resp.get("user", {})
         initial_points = user.get("points", 0)
@@ -481,13 +675,27 @@ class AccountWorker:
             except MyAgeAPIError as e:
                 log.warning(f"[{self.name}] Time Tower error: {e}")
 
-        # Final state refresh
-        try:
-            final_session = await self.api.get_session()
-            final_user = final_session.get("user", {})
-            current_points = final_user.get("points", initial_points)
-        except Exception:
-            current_points = initial_points
+        # Final state refresh only when an action changed state (avoids redundant /session calls)
+        had_activity = self.auto_tower or any(
+            stats[k] > 0
+            for k in (
+                "daily_reward",
+                "vault_claimed",
+                "spins_count",
+                "boss_hits",
+                "tasks_done",
+                "codes_redeemed",
+                "achievements_claimed",
+            )
+        )
+        current_points = initial_points
+        if had_activity:
+            try:
+                final_session = await self.api.get_session()
+                final_user = final_session.get("user", {})
+                current_points = final_user.get("points", initial_points)
+            except Exception:
+                current_points = initial_points
 
         diff = current_points - initial_points
         log.info(f"[{self.name}] Cycle finished! Final points: {current_points:,} AGE (Gained: +{diff:,} AGE)")
