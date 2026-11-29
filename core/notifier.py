@@ -6,7 +6,8 @@ from core.logger import log
 
 class TelegramNotifier:
     """
-    Sends execution summaries and alerts to your personal Telegram chat via Bot API.
+    Sends urgent one-off Telegram alerts (e.g. manual auth/re-login failures) via Bot API.
+    Routine account summaries and status live inside the single TelegramHub dashboard bubble.
     """
     def __init__(self, bot_token: Optional[str] = None, chat_id: Optional[str] = None):
         self.bot_token = bot_token.strip() if bot_token else None

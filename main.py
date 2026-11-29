@@ -11,24 +11,26 @@ import time
 import random
 import urllib.parse
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from core.auth import (
     TelethonQRLogin,
     render_qr_terminal,
     resolve_telethon_app_creds,
     test_proxy_connectivity,
 )
-from core.client import MyAgeClient
+from core.client import MyAgeClient, ProxyPacer
 from core.logger import log, set_console_verbosity
 from core.notifier import TelegramNotifier
 from core.telegram_hub import TelegramHub
 from core.wallet import short_wallet_address
 from core.utils import (
     atomic_write_json,
+    default_config,
     extract_tg_user_id,
     init_data_age_seconds,
     load_env_file,
     load_proxy_pool,
+    merge_config_defaults,
     normalize_phone,
     normalize_proxy_url,
     pick_unused_proxy,
@@ -44,19 +46,7 @@ CONFIG_FILE = "config.json"
 
 
 def _default_config() -> Dict[str, Any]:
-    return {
-        "accounts": [],
-        "intervals": {
-            "routine_check_interval_seconds": 14400,
-            "vault_boss_check_interval_seconds": 1800,
-            "account_delay_min_seconds": 45.0,
-            "account_delay_max_seconds": 135.0,
-            "quiet_hours_enabled": True,
-            "quiet_hours_start": "00:00",
-            "quiet_hours_end": "06:00",
-            "quiet_hours_tz_offset": 1,
-        },
-    }
+    return default_config()
 
 
 def _parse_hhmm_minutes(val: Any, default_mins: int) -> int:
@@ -167,7 +157,13 @@ def load_config() -> Dict[str, Any]:
 
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            raise ValueError("Top-level config must be a JSON object")
+        if merge_config_defaults(cfg):
+            atomic_write_json(CONFIG_FILE, cfg)
+            log.info(f"Updated '{CONFIG_FILE}' with new default settings (existing values preserved).")
+        return cfg
     except Exception as e:
         log.error(f"Failed to parse '{CONFIG_FILE}': {e}")
         sys.exit(1)
@@ -206,38 +202,91 @@ async def run_single_round(
     accounts: List[Dict[str, Any]],
     notifier: Optional[TelegramNotifier] = None,
     full_config: Optional[Dict[str, Any]] = None,
+    on_account_complete: Optional[Callable[[str, Dict[str, Any], int, int], Awaitable[None]]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Executes one cycle across all enabled accounts in randomized order with natural spacing.
+    Executes one cycle across all enabled accounts concurrently with randomized startup
+    stagger delays, shuffled per-account steps, and per-exit-IP request pacing.
     """
     enabled_accounts = [a for a in accounts if a.get("enabled", True)]
     for acc in accounts:
         if not acc.get("enabled", True):
             log.debug(f"Skipping disabled account: {acc.get('name', 'Account')}")
 
+    if not enabled_accounts:
+        return []
+
     random.shuffle(enabled_accounts)
     _audit_shared_infrastructure(enabled_accounts)
+
     intervals = (full_config or {}).get("intervals") or {}
-    delay_min = float(intervals.get("account_delay_min_seconds", 45.0))
-    delay_max = max(delay_min, float(intervals.get("account_delay_max_seconds", 135.0)))
+    total_enabled = len(enabled_accounts)
+    max_conc = max(1, int(intervals.get("max_concurrent_accounts", 10)))
+    default_stagger = min(300.0, max(20.0, (total_enabled - 1) * 18.0))
+    stagger_max = (
+        max(0.0, float(intervals.get("startup_stagger_max_seconds", default_stagger)))
+        if total_enabled > 1
+        else 0.0
+    )
+    gap_min = max(0.0, float(intervals.get("shared_proxy_gap_min_seconds", 1.5)))
+    gap_max = max(gap_min, float(intervals.get("shared_proxy_gap_max_seconds", 3.5)))
+    proxy_pacer = ProxyPacer(min_gap_seconds=gap_min, max_gap_seconds=gap_max)
 
-    results = []
-    for i, acc in enumerate(enabled_accounts):
-        worker = AccountWorker(acc, notifier=notifier, full_config=full_config, config_file=CONFIG_FILE)
-        try:
-            res = await worker.run_cycle()
-            results.append({"account": acc.get("name"), "result": res})
-        except Exception as e:
-            log.error(f"Error during cycle for {acc.get('name')}: {e}")
-        finally:
-            await worker.close()
+    if total_enabled > 1:
+        log.info(
+            f"🎲 Running {total_enabled} accounts concurrently "
+            f"(concurrency: {min(max_conc, total_enabled)}, spread: ~{stagger_max:.0f}s)..."
+        )
 
-        # Spread out requests across accounts to avoid burst correlation
-        if i < len(enabled_accounts) - 1:
-            delay = random.uniform(delay_min, delay_max)
-            log.debug(f"Waiting {delay:.1f}s before processing next account...")
-            await asyncio.sleep(delay)
+    staggers: List[float] = []
+    for idx in range(total_enabled):
+        if total_enabled == 1 or stagger_max <= 0:
+            staggers.append(0.0)
+        elif idx == 0:
+            staggers.append(random.uniform(0.0, min(6.0, stagger_max)))
+        else:
+            staggers.append(random.uniform(min(3.0, stagger_max), stagger_max))
 
+    semaphore = asyncio.Semaphore(max_conc)
+    progress_lock = asyncio.Lock()
+    completed_count = 0
+    results: List[Dict[str, Any]] = []
+
+    async def _run_one(acc: Dict[str, Any], stagger: float) -> None:
+        nonlocal completed_count
+        acc_name = acc.get("name", "Account")
+        if stagger > 0:
+            log.debug(f"[{acc_name}] Staggered start in {stagger:.1f}s...")
+            await asyncio.sleep(stagger)
+
+        res: Dict[str, Any]
+        async with semaphore:
+            worker = AccountWorker(
+                acc,
+                notifier=notifier,
+                full_config=full_config,
+                config_file=CONFIG_FILE,
+                proxy_pacer=proxy_pacer,
+            )
+            try:
+                res = await worker.run_cycle()
+            except Exception as e:
+                log.error(f"Error during cycle for {acc_name}: {e}")
+                res = {"success": False, "error": str(e)}
+            finally:
+                await worker.close()
+
+        async with progress_lock:
+            completed_count += 1
+            done_now = completed_count
+            results.append({"account": acc_name, "result": res})
+            if on_account_complete is not None:
+                try:
+                    await on_account_complete(acc_name, res, done_now, total_enabled)
+                except Exception as cb_err:
+                    log.debug(f"Hub live update callback note: {cb_err}")
+
+    await asyncio.gather(*(_run_one(acc, staggers[i]) for i, acc in enumerate(enabled_accounts)))
     return results
 
 
@@ -304,22 +353,31 @@ async def run_daemon(config: Dict[str, Any]):
                 continue
 
             # Run routine cycle
+            enabled_count = sum(1 for a in accounts if a.get("enabled", True))
             if hub:
                 hub.is_in_quiet_hours = False
                 hub.is_running_cycle = True
+                hub.set_cycle_progress(0, enabled_count)
                 await hub.update_dashboard()
 
-            notifier = TelegramNotifier(bot_token, chat_id) if (bot_token and chat_id) else None
-            results = await run_single_round(accounts, notifier=notifier, full_config=current_cfg)
+            async def _on_account_done(acc_name: str, res: Dict[str, Any], done: int, total: int) -> None:
+                if hub:
+                    hub.record_account_result(acc_name, res)
+                    hub.set_cycle_progress(done, total)
+                    await hub.update_dashboard()
 
-            # Update Hub with per-account results (both successes and auth/network errors)
-            if hub:
-                hub.is_running_cycle = False
-                for item in results:
-                    res = item.get("result") or {}
-                    acc_name = item.get("account")
-                    if acc_name:
-                        hub.record_account_result(acc_name, res)
+            notifier = TelegramNotifier(bot_token, chat_id) if (bot_token and chat_id) else None
+            try:
+                await run_single_round(
+                    accounts,
+                    notifier=notifier,
+                    full_config=current_cfg,
+                    on_account_complete=_on_account_done if hub else None,
+                )
+            finally:
+                if hub:
+                    hub.is_running_cycle = False
+                    hub.clear_cycle_progress()
 
             # Sleep until next scheduled run (+/- 25% natural drift around routine_interval)
             drift_span = max(300.0, routine_interval * 0.25)

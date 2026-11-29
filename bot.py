@@ -4,8 +4,9 @@ import html
 import json
 import os
 import random
+import time
 from typing import Any, Dict, Optional
-from core.client import MyAgeClient, MyAgeAPIError
+from core.client import MyAgeClient, MyAgeAPIError, ProxyPacer
 from core.api import MyAgeAPI
 from core.auth import TelethonAuth, resolve_telethon_app_creds
 from core.notifier import TelegramNotifier
@@ -13,8 +14,10 @@ from core.logger import log
 from core.utils import (
     atomic_write_json,
     extract_tg_user_id,
+    format_duration_short,
     get_cooldown_entry,
     init_data_age_seconds,
+    inspect_vault_state,
     is_in_cooldown,
     normalize_proxy_url,
     set_cooldown,
@@ -40,6 +43,7 @@ class AccountWorker:
         config_file: str = "config.json",
         cooldown_file: str = "sessions/cooldowns.json",
         wallet_file: str = "sessions/wallets.json",
+        proxy_pacer: Optional[ProxyPacer] = None,
     ):
         self.config = account_config
         self.full_config = full_config
@@ -92,7 +96,8 @@ class AccountWorker:
             init_data=init_data,
             platform=platform,
             proxy=normalized_proxy,
-            user_agent=account_config.get("user_agent")
+            user_agent=account_config.get("user_agent"),
+            proxy_pacer=proxy_pacer,
         )
         self.api = MyAgeAPI(self.client)
         uid = extract_tg_user_id(self.client.init_data) or telethon_cfg.get("tg_id")
@@ -300,21 +305,7 @@ class AccountWorker:
     @staticmethod
     def _estimate_vault_amount(session_resp: Dict[str, Any]) -> Optional[int]:
         """Estimates current Vault balance from session timing fields (None if unavailable)."""
-        v = session_resp.get("vault") or {}
-        server_now = session_resp.get("serverNow")
-        started_at = v.get("startedAt")
-        per_hour = v.get("perHour")
-        if server_now is None or started_at is None or per_hour is None:
-            return None
-        try:
-            full_at = v.get("fullAt")
-            elapsed = max(0, int(server_now) - int(started_at))
-            if full_at is not None:
-                cap = max(0, int(full_at) - int(started_at))
-                elapsed = min(elapsed, cap)
-            return int(float(per_hour) * elapsed / 3_600_000)
-        except (TypeError, ValueError):
-            return None
+        return inspect_vault_state(session_resp).get("est_amount")
 
     async def _run_daily(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         daily_state = session_resp.get("daily", {})
@@ -333,17 +324,36 @@ class AccountWorker:
             log.debug(f"[{self.name}] Daily check-in already claimed for today.")
 
     async def _run_vault(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
-        est_amount = self._estimate_vault_amount(session_resp)
-        if est_amount is not None and est_amount < 1:
-            log.debug(f"[{self.name}] 🏦 Vault empty (0 AGE accumulated yet). Skipping claim.")
+        v_state = inspect_vault_state(session_resp)
+        stats["vault_status"] = v_state["status"]
+        stats["vault_fill_pct"] = v_state["fill_pct"]
+        stats["vault_remaining_seconds"] = v_state["remaining_seconds"]
+        stats["vault_duration_seconds"] = v_state["duration_seconds"]
+        stats["vault_full_ts"] = v_state["full_local_ts"]
+
+        if not v_state["ready"]:
+            if v_state["status"] == "filling":
+                pct_txt = f"{v_state['fill_pct']}%" if v_state["fill_pct"] is not None else "in progress"
+                rem_txt = format_duration_short(v_state["remaining_seconds"])
+                log.debug(f"[{self.name}] 🏦 Vault filling ({pct_txt} · ~{rem_txt} left until full). Skipping claim.")
+            elif v_state["status"] == "empty":
+                log.debug(f"[{self.name}] 🏦 Vault empty (0 AGE accumulated yet). Skipping claim.")
+            else:
+                log.debug(f"[{self.name}] 🏦 Vault completion timing unavailable. Skipping claim.")
             return
+
         try:
             v_res = await self.api.claim_vault()
             claimed_amt = v_res.get("amount", 0)
             stats["vault_claimed"] = claimed_amt
             if claimed_amt > 0:
+                stats["vault_status"] = "claimed"
+                stats["vault_fill_pct"] = 100
+                stats["vault_remaining_seconds"] = 0
+                stats["vault_full_ts"] = None
                 log.info(f"[{self.name}] 🏦 Vault claimed! -> +{claimed_amt:,} AGE")
             else:
+                stats["vault_status"] = "empty"
                 log.debug(f"[{self.name}] Vault returned +0 AGE.")
         except MyAgeAPIError as e:
             log.debug(f"[{self.name}] Vault note: {e}")
@@ -701,12 +711,6 @@ class AccountWorker:
                 f"[{self.name}] 💎 Connected new TON wallet -> "
                 f"{short_wallet_address(bound_addr)} ({bound_addr})"
             )
-            if self.notifier and self.notifier.enabled:
-                await self.notifier.send_message(
-                    f"💎 <b>TON Wallet Connected — {html.escape(str(self.name))}</b>\n"
-                    f"Address: <code>{html.escape(str(bound_addr))}</code>\n"
-                    f"<i>Seed backed up locally in sessions/wallets.json</i>"
-                )
             return {"status": "connected", "address": bound_addr}
         except MyAgeAPIError as e:
             log.warning(f"[{self.name}] TON wallet connect note: {e}")
@@ -742,12 +746,20 @@ class AccountWorker:
 
         daily_state = session_resp.get("daily", {})
         hunt_state = session_resp.get("hunt", {})
+        v_state = inspect_vault_state(session_resp)
         stats = {
+            "initial_points": initial_points,
+            "points_diff": 0,
             "daily_reward": 0,
             "daily_claimed": not daily_state.get("ready", True),
             "streak_day": daily_state.get("day", 1),
             "streak": daily_state.get("streak", 1),
             "vault_claimed": 0,
+            "vault_status": v_state["status"],
+            "vault_fill_pct": v_state["fill_pct"],
+            "vault_remaining_seconds": v_state["remaining_seconds"],
+            "vault_duration_seconds": v_state["duration_seconds"],
+            "vault_full_ts": v_state["full_local_ts"],
             "spins_count": 0,
             "boss_hits": 0,
             "boss_status": "Unknown",
@@ -758,6 +770,7 @@ class AccountWorker:
             "achievements_claimed": 0,
             "wallet": user.get("wallet") or (self.config.get("wallet") or {}).get("address"),
             "wallet_connected": False,
+            "last_run_ts": None,
         }
 
         # 1. Welcome Bonus Check (one-time onboarding)
@@ -794,10 +807,15 @@ class AccountWorker:
         if self.auto_wallet and not self._has_connected_wallet_cached(self.config):
             routine_steps.append(self._run_wallet_connect)
 
+        intervals = (self.full_config or {}).get("intervals") or {}
+        step_min = max(0.0, float(intervals.get("step_delay_min_seconds", 4.0)))
+        step_max = max(step_min, float(intervals.get("step_delay_max_seconds", 12.0)))
+
         random.shuffle(routine_steps)
-        for step in routine_steps:
+        for step_idx, step in enumerate(routine_steps):
             await step(session_resp, stats)
-            await asyncio.sleep(random.uniform(1.5, 4.0))
+            if step_idx < len(routine_steps) - 1 and step_max > 0:
+                await asyncio.sleep(random.uniform(step_min, step_max))
 
         # 3. Time Tower Game (Optional)
         if self.auto_tower:
@@ -885,19 +903,8 @@ class AccountWorker:
         tail = (" · " + " | ".join(summary_parts)) if summary_parts else ""
         log.info(f"[{self.name}] ✓ {current_points:,} AGE (+{diff:,}){tail}")
 
-        # Send Telegram Summary if notifier is configured
-        if self.notifier and self.notifier.enabled:
-            await self.notifier.send_daily_summary(
-                account_name=self.name,
-                initial_points=initial_points,
-                current_points=current_points,
-                daily_reward=stats["daily_reward"],
-                vault_claimed=stats["vault_claimed"],
-                spins_count=stats["spins_count"],
-                boss_hits=stats["boss_hits"],
-                tasks_done=stats["tasks_done"],
-                codes_redeemed=stats["codes_redeemed"]
-            )
+        stats["points_diff"] = diff
+        stats["last_run_ts"] = time.time()
 
         return {"success": True, "stats": stats, "final_points": current_points}
 

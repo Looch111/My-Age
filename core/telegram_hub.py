@@ -9,18 +9,43 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from core.logger import log
+from core.notifier import TelegramNotifier
 from core.utils import (
     append_proxies_to_pool,
     atomic_write_json,
+    default_config,
     extract_init_data_from_url,
     extract_tg_user_id,
+    format_duration_short,
     init_data_age_seconds,
+    inspect_vault_state,
     load_proxy_pool,
     normalize_proxy_url,
     pick_unused_proxy,
     upsert_account_record,
 )
 from core.wallet import short_wallet_address
+
+
+_SUMMARY_PERSIST_KEYS = (
+    "final_points",
+    "points_diff",
+    "daily_claimed",
+    "streak_day",
+    "vault_claimed",
+    "vault_claimed_amt",
+    "vault_status",
+    "vault_fill_pct",
+    "vault_full_ts",
+    "vault_duration_secs",
+    "spins",
+    "hunt_found",
+    "hunt_total",
+    "boss_status",
+    "wallet",
+    "last_error",
+    "last_run_ts",
+)
 
 
 class TelegramHub:
@@ -48,12 +73,19 @@ class TelegramHub:
         self.temp_prompt_id: Optional[int] = None
 
         self.is_running_cycle: bool = False
+        self.cycle_progress: Optional[tuple[int, int]] = None
         self.daemon_paused: bool = False
         self.is_in_quiet_hours: bool = False
         self.next_run_timestamp: Optional[float] = None
         self.account_summaries: Dict[str, Dict[str, Any]] = {}
 
         self._load_state()
+
+    def set_cycle_progress(self, completed: int, total: int) -> None:
+        self.cycle_progress = (max(0, int(completed)), max(0, int(total)))
+
+    def clear_cycle_progress(self) -> None:
+        self.cycle_progress = None
 
     async def get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -76,11 +108,23 @@ class TelegramHub:
                         self.active_view = "main"
                     self.selected_account_idx = data.get("selected_account_idx", 0)
                     self.daemon_paused = data.get("daemon_paused", False)
+                    raw_summaries = data.get("account_summaries")
+                    if isinstance(raw_summaries, dict):
+                        self.account_summaries = {
+                            str(k): {sk: sv for sk, sv in v.items() if sk in _SUMMARY_PERSIST_KEYS}
+                            for k, v in raw_summaries.items()
+                            if isinstance(v, dict)
+                        }
             except Exception as e:
                 log.warning(f"Could not load hub state: {e}")
 
     def _save_state(self):
         try:
+            safe_summaries = {
+                str(k): {sk: sv for sk, sv in v.items() if sk in _SUMMARY_PERSIST_KEYS}
+                for k, v in self.account_summaries.items()
+                if isinstance(v, dict)
+            }
             atomic_write_json(
                 self.STATE_FILE,
                 {
@@ -88,6 +132,7 @@ class TelegramHub:
                     "active_view": self.active_view,
                     "selected_account_idx": self.selected_account_idx,
                     "daemon_paused": self.daemon_paused,
+                    "account_summaries": safe_summaries,
                 },
             )
         except Exception as e:
@@ -95,59 +140,74 @@ class TelegramHub:
 
     def load_config(self) -> Dict[str, Any]:
         if not os.path.exists(self.CONFIG_FILE):
-            return {
-                "accounts": [],
-                "intervals": {
-                    "routine_check_interval_seconds": 14400,
-                    "vault_boss_check_interval_seconds": 1800,
-                },
-            }
+            return default_config()
         with open(self.CONFIG_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
 
     def save_config(self, cfg: Dict[str, Any]):
         atomic_write_json(self.CONFIG_FILE, cfg)
 
-    def record_account_result(self, account_name: str, res: Dict[str, Any]):
+    def record_account_result(self, account_name: str, res: Dict[str, Any], save: bool = True):
         if res.get("success"):
             st = res.get("stats", {})
+            v_claimed_amt = int(st.get("vault_claimed") or 0)
+            v_status = st.get("vault_status")
+            if not v_status:
+                v_status = "claimed" if v_claimed_amt > 0 else "unknown"
             self.account_summaries[account_name] = {
                 "final_points": res.get("final_points"),
+                "points_diff": int(st.get("points_diff") or 0),
                 "daily_claimed": bool(st.get("daily_claimed") or st.get("daily_reward", 0) > 0),
                 "streak_day": st.get("streak_day", 1),
-                "vault_claimed": st.get("vault_claimed", 0) > 0,
+                "vault_claimed": v_claimed_amt > 0,
+                "vault_claimed_amt": v_claimed_amt,
+                "vault_status": v_status,
+                "vault_fill_pct": st.get("vault_fill_pct"),
+                "vault_full_ts": st.get("vault_full_ts"),
+                "vault_duration_secs": st.get("vault_duration_seconds"),
                 "spins": st.get("spins_count", 0),
                 "hunt_found": st.get("hunt_found", 0),
                 "hunt_total": st.get("hunt_total", 10),
                 "boss_status": st.get("boss_status", "Standby"),
                 "wallet": st.get("wallet"),
                 "last_error": None,
+                "last_run_ts": st.get("last_run_ts") or time.time(),
             }
         else:
             prev = dict(self.account_summaries.get(account_name) or {})
             err = str(res.get("error") or "Cycle failed").strip()
             prev["last_error"] = err[:140] + ("..." if len(err) > 140 else "")
+            prev["last_run_ts"] = time.time()
             self.account_summaries[account_name] = prev
+        if save:
+            self._save_state()
 
     def _record_session_snapshot(self, account_name: str, session_resp: Dict[str, Any]):
         u = session_resp.get("user", {})
         points = u.get("points")
         if not isinstance(points, int):
             return
+        v_state = inspect_vault_state(session_resp)
         self.record_account_result(
             account_name,
             {
                 "success": True,
                 "final_points": points,
                 "stats": {
+                    "points_diff": 0,
                     "daily_claimed": not session_resp.get("daily", {}).get("ready", True),
                     "streak_day": session_resp.get("daily", {}).get("day", 1),
-                    "vault_claimed": False,
+                    "vault_claimed": 0,
+                    "vault_status": v_state["status"],
+                    "vault_fill_pct": v_state["fill_pct"],
+                    "vault_duration_seconds": v_state["duration_seconds"],
+                    "vault_full_ts": v_state["full_local_ts"],
                     "spins_count": 0,
                     "hunt_found": session_resp.get("hunt", {}).get("found", 0),
                     "hunt_total": session_resp.get("hunt", {}).get("total", 10),
                     "boss_status": "Live" if (session_resp.get("boss") or {}).get("status") == "live" else "Event Ended",
                     "wallet": u.get("wallet"),
+                    "last_run_ts": time.time(),
                 },
             },
         )
@@ -228,41 +288,165 @@ class TelegramHub:
 
     # ───────────── Dashboard Renderers ─────────────
 
+    @staticmethod
+    def _short_label(name: str, max_len: int = 18) -> str:
+        text = str(name or "Account").strip()
+        if len(text) <= max_len:
+            return text
+        return text[: max_len - 1].rstrip() + "…"
+
+    @staticmethod
+    def _format_vault_status(summary: Dict[str, Any], short: bool = False) -> str:
+        if not summary or ("final_points" not in summary and not summary.get("last_error")):
+            return "⏳" if short else "Not synced yet"
+
+        claimed_amt = int(summary.get("vault_claimed_amt") or 0)
+        if summary.get("vault_claimed") or summary.get("vault_status") == "claimed":
+            if claimed_amt > 0:
+                return f"🏦 +{claimed_amt:,} ✅" if short else f"Claimed (+{claimed_amt:,} AGE) ✅"
+            return "🏦 ✅" if short else "Claimed ✅"
+
+        v_status = summary.get("vault_status")
+        if v_status == "filling":
+            full_ts = summary.get("vault_full_ts")
+            dur = summary.get("vault_duration_secs")
+            if isinstance(full_ts, (int, float)):
+                rem = max(0.0, float(full_ts) - time.time())
+                if rem <= 0:
+                    return "🏦 Ready" if short else "100% Ready (claims next run)"
+                pct = summary.get("vault_fill_pct")
+                if isinstance(dur, (int, float)) and dur > 0:
+                    elapsed = max(0.0, dur - rem)
+                    pct = min(99, max(0, int((elapsed * 100) // dur)))
+                rem_txt = format_duration_short(rem)
+                pct_txt = f"{int(pct)}%" if pct is not None else "Filling"
+                return f"🏦 {pct_txt} ({rem_txt})" if short else f"Filling {pct_txt} (~{rem_txt} left)"
+            return "🏦 Filling" if short else "Filling..."
+
+        if v_status == "ready":
+            return "🏦 Ready" if short else "Ready (claims next run)"
+        if v_status == "empty":
+            return "🏦 Empty" if short else "Empty (0 AGE yet)"
+        return "🏦 …" if short else "Accumulating..."
+
+    @staticmethod
+    def _build_overview_section(
+        overview_rows: List[str],
+        selected_idx: int,
+        fixed_chars: int,
+        max_chars: int = 3850,
+    ) -> List[str]:
+        if not overview_rows:
+            return []
+        heading = "📋 <b>All Accounts</b>"
+        full_section = [heading, *overview_rows, ""]
+        full_len = sum(len(x) + 1 for x in full_section)
+        if fixed_chars + full_len <= max_chars:
+            return full_section
+
+        budget = max(120, max_chars - fixed_chars - len(heading) - 96)
+        start = end = max(0, min(selected_idx, len(overview_rows) - 1))
+        used = len(overview_rows[start])
+        while True:
+            grew = False
+            if start > 0 and used + len(overview_rows[start - 1]) + 1 <= budget:
+                start -= 1
+                used += len(overview_rows[start]) + 1
+                grew = True
+            if end + 1 < len(overview_rows) and used + len(overview_rows[end + 1]) + 1 <= budget:
+                end += 1
+                used += len(overview_rows[end]) + 1
+                grew = True
+            if not grew:
+                break
+
+        note = f"<i>(Showing {start + 1}–{end + 1} of {len(overview_rows)} · Prev/Next to scroll)</i>"
+        return [heading, *overview_rows[start : end + 1], note, ""]
+
     def render_main_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
         accounts = config.get("accounts", [])
         total_accs = len(accounts)
 
-        status_icon = (
-            "⏸️ Paused"
-            if self.daemon_paused
-            else (
-                "🔄 Running Cycle..."
-                if self.is_running_cycle
-                else ("😴 Quiet Hours" if self.is_in_quiet_hours else "🟢 24/7 Active")
-            )
-        )
+        if self.daemon_paused:
+            status_icon = "⏸️ Paused"
+        elif self.is_running_cycle and self.cycle_progress:
+            done, total = self.cycle_progress
+            status_icon = f"🔄 Running Cycle ({done}/{total})..."
+        elif self.is_running_cycle:
+            status_icon = "🔄 Running Cycle..."
+        elif self.is_in_quiet_hours:
+            status_icon = "😴 Quiet Hours"
+        else:
+            status_icon = "🟢 24/7 Active"
 
-        lines = [
+        synced_points: List[int] = []
+        synced_diffs: List[int] = []
+        for i, acc in enumerate(accounts):
+            acc_name = acc.get("name", f"Account #{i + 1}")
+            s = self.account_summaries.get(acc_name, {})
+            if isinstance(s.get("final_points"), int):
+                synced_points.append(s["final_points"])
+                synced_diffs.append(int(s.get("points_diff") or 0))
+
+        totals_txt = ""
+        if synced_points:
+            tot_age = sum(synced_points)
+            tot_diff = sum(synced_diffs)
+            diff_str = f" (+{tot_diff:,})" if tot_diff > 0 else (f" ({tot_diff:,})" if tot_diff < 0 else "")
+            totals_txt = f" · 💰 {tot_age:,} AGE{diff_str}"
+
+        header_lines = [
             "⚡ <b>MY AGE AUTOMATION HUB</b>",
-            f"{status_icon} · {total_accs} Account{'s' if total_accs != 1 else ''}\n",
+            f"{status_icon} · {total_accs} Account{'s' if total_accs != 1 else ''}{totals_txt}\n",
         ]
 
+        overview_rows: List[str] = []
+        detail_lines: List[str] = []
+        idx = 0
+
         if not accounts:
-            lines.append("⚠️ <i>No accounts configured yet.</i>\n")
-            lines.append("Tap <b>➕ Add / Update Account</b> below and paste your <code>initData</code> string (or WebApp URL).\n")
+            detail_lines.append("⚠️ <i>No accounts configured yet.</i>\n")
+            detail_lines.append("Tap <b>➕ Add / Update Account</b> below and paste your <code>initData</code> string (or WebApp URL).\n")
         else:
             idx, acc = self._get_selected_account(config)
+            if total_accs > 1:
+                for i, acc_i in enumerate(accounts):
+                    name_i = acc_i.get("name", f"Account #{i + 1}")
+                    short_i = html.escape(self._short_label(name_i, 18))
+                    marker = "▶" if i == idx else "•"
+                    s_i = self.account_summaries.get(name_i, {})
+                    if not acc_i.get("enabled", True):
+                        overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — <i>Disabled</i>")
+                    elif isinstance(s_i.get("final_points"), int):
+                        pts_i = s_i["final_points"]
+                        d_i = int(s_i.get("points_diff") or 0)
+                        d_txt = f" (+{d_i:,})" if d_i > 0 else (f" ({d_i:,})" if d_i < 0 else "")
+                        v_short = self._format_vault_status(s_i, short=True)
+                        err_flag = " · ⚠️" if s_i.get("last_error") else ""
+                        overview_rows.append(
+                            f"{marker} <b>{i + 1}. {short_i}</b> — <code>{pts_i:,}</code>{d_txt} · {v_short}{err_flag}"
+                        )
+                    elif s_i.get("last_error"):
+                        overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — ⚠️ <i>Auth/Cycle error</i>")
+                    else:
+                        overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — <i>Waiting for run…</i>")
+
             acc_name = acc.get("name", f"Account #{idx + 1}")
             safe_name = html.escape(acc_name)
             summary = self.account_summaries.get(acc_name, {})
 
             points = summary.get("final_points")
-            points_str = f"{points:,} AGE" if isinstance(points, int) else "Waiting for run..."
+            if isinstance(points, int):
+                p_diff = int(summary.get("points_diff") or 0)
+                diff_tail = f" (+{p_diff:,})" if p_diff > 0 else (f" ({p_diff:,})" if p_diff < 0 else "")
+                points_str = f"{points:,} AGE{diff_tail}"
+            else:
+                points_str = "Waiting for run..."
 
             if summary and "final_points" in summary:
                 day = summary.get("streak_day", 1)
                 streak_str = f"Day {day}/7 ({'Claimed ✅' if summary.get('daily_claimed') else 'Ready'})"
-                vault_str = "Claimed ✅" if summary.get("vault_claimed") else "Accumulating..."
+                vault_str = self._format_vault_status(summary, short=False)
                 codes_str = f"{summary.get('hunt_found', 0)}/{summary.get('hunt_total', 10)} Redeemed"
                 spins_str = f"{summary.get('spins', 0)} completed"
                 boss_str = html.escape(str(summary.get("boss_status", "Standby")))
@@ -297,18 +481,18 @@ class TelegramHub:
             wallet_str = short_wallet_address(wallet_raw)
 
             disabled_tag = " <i>(Disabled)</i>" if not acc.get("enabled", True) else ""
-            lines.append(f"👤 <b>{safe_name}</b>" + (f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else "") + disabled_tag)
-            lines.append(f"├ 💰 <b>Balance:</b> <code>{points_str}</code>")
-            lines.append(f"├ 🔐 <b>Session:</b> {auth_str}")
-            lines.append(f"├ 💎 <b>TON Wallet:</b> <code>{html.escape(wallet_str)}</code>")
-            lines.append(f"├ 📅 <b>Daily Streak:</b> {streak_str}")
-            lines.append(f"├ 🏦 <b>Vault Drip:</b> {vault_str}")
-            lines.append(f"├ ⏳ <b>Hourglass Codes:</b> {codes_str}")
-            lines.append(f"├ 🎰 <b>Spins:</b> {spins_str}")
-            lines.append(f"├ ⚔️ <b>Boss Status:</b> {boss_str}")
+            detail_lines.append(f"👤 <b>{safe_name}</b>" + (f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else "") + disabled_tag)
+            detail_lines.append(f"├ 💰 <b>Balance:</b> <code>{points_str}</code>")
+            detail_lines.append(f"├ 🔐 <b>Session:</b> {auth_str}")
+            detail_lines.append(f"├ 💎 <b>TON Wallet:</b> <code>{html.escape(wallet_str)}</code>")
+            detail_lines.append(f"├ 📅 <b>Daily Streak:</b> {streak_str}")
+            detail_lines.append(f"├ 🏦 <b>Vault Drip:</b> {vault_str}")
+            detail_lines.append(f"├ ⏳ <b>Hourglass Codes:</b> {codes_str}")
+            detail_lines.append(f"├ 🎰 <b>Spins:</b> {spins_str}")
+            detail_lines.append(f"├ ⚔️ <b>Boss Status:</b> {boss_str}")
             if summary.get("last_error"):
-                lines.append(f"├ ⚠️ <b>Last Error:</b> <code>{html.escape(summary['last_error'])}</code>")
-            lines.append(f"└ 🌐 <b>Network:</b> {proxy_str}\n")
+                detail_lines.append(f"├ ⚠️ <b>Last Error:</b> <code>{html.escape(summary['last_error'])}</code>")
+            detail_lines.append(f"└ 🌐 <b>Network:</b> {proxy_str}\n")
 
         if not accounts:
             countdown_str = "Waiting for account"
@@ -321,8 +505,14 @@ class TelegramHub:
             countdown_str = "Paused" if self.daemon_paused else "Standby"
 
         now_str = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-        lines.append(f"⏱ <b>Next auto run:</b> <code>{countdown_str}</code>")
-        lines.append(f"🔄 <b>Last synced:</b> <code>{now_str}</code>")
+        footer_lines = [
+            f"⏱ <b>Next auto run:</b> <code>{countdown_str}</code>",
+            f"🔄 <b>Last synced:</b> <code>{now_str}</code>",
+        ]
+
+        fixed_chars = sum(len(x) + 1 for x in (*header_lines, *detail_lines, *footer_lines))
+        overview_section = self._build_overview_section(overview_rows, idx, fixed_chars)
+        lines = [*header_lines, *overview_section, *detail_lines, *footer_lines]
 
         keyboard: List[List[Dict[str, str]]] = []
         if accounts:
@@ -859,13 +1049,23 @@ class TelegramHub:
                 if acc:
                     from bot import AccountWorker
 
-                    worker = AccountWorker(acc, full_config=cfg, config_file=self.CONFIG_FILE)
-                    res = await worker.run_cycle()
-                    await worker.close()
+                    self.set_cycle_progress(0, 1)
+                    auth_notifier = TelegramNotifier(self.bot_token, self.allowed_chat_id)
+                    worker = AccountWorker(
+                        acc,
+                        notifier=auth_notifier,
+                        full_config=cfg,
+                        config_file=self.CONFIG_FILE,
+                    )
+                    try:
+                        res = await worker.run_cycle()
+                    finally:
+                        await worker.close()
                     self.record_account_result(acc.get("name", "Account"), res)
         except Exception as e:
             log.error(f"Error during manual run trigger: {e}")
         finally:
+            self.clear_cycle_progress()
             self.is_running_cycle = False
             await self.update_dashboard()
 

@@ -1,5 +1,6 @@
 import errno
 import json
+import math
 import os
 import re
 import tempfile
@@ -353,6 +354,69 @@ def default_account_settings() -> Dict[str, Any]:
     }
 
 
+def default_intervals() -> Dict[str, Any]:
+    """Returns canonical default scheduler, concurrency, and pacing settings."""
+    return {
+        "routine_check_interval_seconds": 14400,
+        "vault_boss_check_interval_seconds": 1800,
+        "account_delay_min_seconds": 45.0,
+        "account_delay_max_seconds": 135.0,
+        "max_concurrent_accounts": 10,
+        "step_delay_min_seconds": 4.0,
+        "step_delay_max_seconds": 12.0,
+        "shared_proxy_gap_min_seconds": 1.5,
+        "shared_proxy_gap_max_seconds": 3.5,
+        "quiet_hours_enabled": True,
+        "quiet_hours_start": "00:00",
+        "quiet_hours_end": "06:00",
+        "quiet_hours_tz_offset": 1,
+    }
+
+
+def default_config() -> Dict[str, Any]:
+    """Returns a clean default config.json structure."""
+    return {
+        "accounts": [],
+        "intervals": default_intervals(),
+    }
+
+
+def merge_config_defaults(cfg: Dict[str, Any]) -> bool:
+    """
+    Non-destructively populates missing interval or per-account setting defaults into
+    an existing config dict without overwriting user-configured values.
+    Returns True if any keys were added.
+    """
+    changed = False
+    if not isinstance(cfg.get("accounts"), list):
+        cfg["accounts"] = []
+        changed = True
+    if not isinstance(cfg.get("intervals"), dict):
+        cfg["intervals"] = {}
+        changed = True
+
+    intervals = cfg["intervals"]
+    for key, val in default_intervals().items():
+        if key not in intervals:
+            intervals[key] = val
+            changed = True
+
+    acc_defaults = default_account_settings()
+    for acc in cfg["accounts"]:
+        if not isinstance(acc, dict):
+            continue
+        if not isinstance(acc.get("settings"), dict):
+            acc["settings"] = {}
+            changed = True
+        settings = acc["settings"]
+        for sk, sv in acc_defaults.items():
+            if sk not in settings:
+                settings[sk] = sv
+                changed = True
+
+    return changed
+
+
 def load_cooldowns(cooldown_file: str = "sessions/cooldowns.json") -> Dict[str, Dict[str, Any]]:
     """Loads persisted per-account cooldown timestamps."""
     if not os.path.exists(cooldown_file):
@@ -491,3 +555,140 @@ def upsert_account_record(
             new_acc["telethon"] = clean_tg
     accounts.append(new_acc)
     return len(accounts) - 1
+
+
+def format_duration_short(seconds: float) -> str:
+    """Formats a non-negative second count concisely (e.g. '2h 15m', '42m', '<1m')."""
+    if seconds <= 0:
+        return "0m"
+    if seconds < 60:
+        return "<1m"
+    total_mins = int(round(seconds / 60.0))
+    hours, mins = divmod(total_mins, 60)
+    if hours >= 1 and mins >= 1:
+        return f"{hours}h {mins}m"
+    if hours >= 1:
+        return f"{hours}h"
+    return f"{mins}m"
+
+
+def _parse_int_field(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_float_field(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def inspect_vault_state(
+    session_resp: Dict[str, Any],
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluates passive Vault readiness strictly from /api/session timing fields.
+    Only marks the vault ready when serverNow >= fullAt (or an explicit bool
+    readiness flag is True when fullAt is unavailable) and accrued balance >= 1.
+    """
+    v = (session_resp or {}).get("vault")
+    if not isinstance(v, dict):
+        v = {}
+
+    now_ms = _parse_int_field((session_resp or {}).get("serverNow"))
+    start_ms = _parse_int_field(v.get("startedAt"))
+    full_ms = _parse_int_field(v.get("fullAt"))
+    per_hour_f = _parse_float_field(v.get("perHour"))
+
+    if now_ms is not None and now_ms <= 0:
+        now_ms = None
+    if start_ms is not None and start_ms <= 0:
+        start_ms = None
+    if full_ms is not None and full_ms <= 0:
+        full_ms = None
+
+    bool_ready: Optional[bool] = None
+    for flag_key in ("full", "isFull", "ready"):
+        if isinstance(v.get(flag_key), bool):
+            bool_ready = v[flag_key]
+            break
+
+    ref_ts = time.time() if now_ts is None else float(now_ts)
+
+    if now_ms is not None and full_ms is not None:
+        remaining_ms = max(0, full_ms - now_ms)
+        duration_ms = (full_ms - start_ms) if (start_ms is not None and full_ms > start_ms) else None
+        if start_ms is not None:
+            raw_elapsed = max(0, now_ms - start_ms)
+            elapsed_ms = min(raw_elapsed, duration_ms) if duration_ms is not None else raw_elapsed
+        else:
+            elapsed_ms = None
+
+        if duration_ms:
+            fill_pct = min(100, max(0, int((elapsed_ms * 100) // duration_ms)))
+        else:
+            fill_pct = 100 if remaining_ms == 0 else 0
+
+        est_amount = (
+            int(per_hour_f * elapsed_ms / 3_600_000)
+            if (per_hour_f is not None and elapsed_ms is not None)
+            else None
+        )
+
+        if remaining_ms > 0:
+            ready = False
+            status = "filling"
+        elif est_amount is not None and est_amount < 1:
+            ready = False
+            status = "empty"
+        elif bool_ready is False:
+            ready = False
+            status = "filling"
+        else:
+            ready = True
+            status = "ready"
+
+        rem_secs = int(math.ceil(remaining_ms / 1000.0)) if remaining_ms > 0 else 0
+        return {
+            "ready": ready,
+            "status": status,
+            "fill_pct": fill_pct,
+            "remaining_seconds": rem_secs,
+            "duration_seconds": int(duration_ms // 1000) if duration_ms is not None else None,
+            "full_local_ts": ref_ts + (remaining_ms / 1000.0),
+            "est_amount": est_amount,
+        }
+
+    est_amount = (
+        int(per_hour_f * max(0, now_ms - start_ms) / 3_600_000)
+        if (now_ms is not None and start_ms is not None and per_hour_f is not None)
+        else None
+    )
+    if bool_ready is True and (est_amount is None or est_amount >= 1):
+        return {
+            "ready": True,
+            "status": "ready",
+            "fill_pct": 100,
+            "remaining_seconds": 0,
+            "duration_seconds": None,
+            "full_local_ts": ref_ts,
+            "est_amount": est_amount,
+        }
+
+    return {
+        "ready": False,
+        "status": "empty" if (est_amount is not None and est_amount < 1) else "unknown",
+        "fill_pct": None,
+        "remaining_seconds": 0,
+        "duration_seconds": None,
+        "full_local_ts": None,
+        "est_amount": est_amount,
+    }

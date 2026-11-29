@@ -2,7 +2,10 @@ import asyncio
 import hashlib
 import random
 import re
+import time
+import urllib.parse
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
 
 import httpx
@@ -30,6 +33,41 @@ class MyAgeAPIError(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.data = data or {}
+
+
+class ProxyPacer:
+    """
+    Coordinates outbound HTTP spacing per proxy host (or 'direct') so concurrent
+    account workers on separate proxies run freely in parallel, while accounts that
+    share an exit IP never emit simultaneous burst requests.
+    """
+
+    def __init__(self, min_gap_seconds: float = 1.5, max_gap_seconds: float = 3.5):
+        self.min_gap_seconds = max(0.0, float(min_gap_seconds))
+        self.max_gap_seconds = max(self.min_gap_seconds, float(max_gap_seconds))
+        self._locks: Dict[str, asyncio.Lock] = {}
+        self._next_allowed: Dict[str, float] = {}
+
+    @staticmethod
+    def key_for_proxy(proxy_url: Optional[str]) -> str:
+        if not proxy_url:
+            return "direct"
+        parsed = urllib.parse.urlparse(proxy_url)
+        return f"host:{(parsed.hostname or proxy_url).lower()}"
+
+    @asynccontextmanager
+    async def acquire(self, proxy_url: Optional[str]):
+        key = self.key_for_proxy(proxy_url)
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            wait = self._next_allowed.get(key, 0.0) - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                yield
+            finally:
+                gap = random.uniform(self.min_gap_seconds, self.max_gap_seconds)
+                self._next_allowed[key] = time.monotonic() + gap
 
 
 class MyAgeClient:
@@ -206,6 +244,7 @@ class MyAgeClient:
         user_agent: Optional[str] = None,
         timeout: float = 30.0,
         max_retries: int = 3,
+        proxy_pacer: Optional[ProxyPacer] = None,
     ):
         self.init_data = init_data.strip()
         if self.init_data.startswith("tma "):
@@ -224,9 +263,18 @@ class MyAgeClient:
         self.client_hints = self._client_hint_headers(self.user_agent, self.platform)
         self.timeout = timeout
         self.max_retries = max_retries
+        self.proxy_pacer = proxy_pacer
 
         self._use_curl_cffi = HAS_CURL_CFFI
         self._client: Optional[Any] = None
+
+    @asynccontextmanager
+    async def _proxy_slot(self):
+        if self.proxy_pacer is None:
+            yield
+            return
+        async with self.proxy_pacer.acquire(self.proxy):
+            yield
 
     def _base_headers(self) -> Dict[str, str]:
         headers = {
@@ -319,13 +367,14 @@ class MyAgeClient:
 
         for attempt in range(1, max_attempts + 1):
             try:
-                client = await self.get_client()
-                resp = await client.request(
-                    method=upper_method,
-                    url=full_url,
-                    headers=headers,
-                    json=body if upper_method == "POST" else None,
-                )
+                async with self._proxy_slot():
+                    client = await self.get_client()
+                    resp = await client.request(
+                        method=upper_method,
+                        url=full_url,
+                        headers=headers,
+                        json=body if upper_method == "POST" else None,
+                    )
                 status_code = int(resp.status_code)
 
                 # Check if Cloudflare or backend returned 5xx / 429

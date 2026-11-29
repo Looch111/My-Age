@@ -9,7 +9,7 @@ A lightweight, high-performance, asynchronous automation bot designed for 24/7 h
 The bot automates every daily interaction available in the My Age Telegram Mini App:
 
 1. 📅 **Daily Streak Check-in:** Automatically claims Day 1–7 streak rewards every 24 hours.
-2. 🏦 **Vault Passive Drip:** Periodically claims accumulated passive AGE tokens so your vault never caps out.
+2. 🏦 **Vault Passive Drip:** Claims accumulated passive AGE tokens strictly once the Vault cycle reaches 100% completion (`serverNow >= fullAt`), skipping incomplete vaults cleanly.
 3. 🎰 **Wheel of Fortune (Spins):** Automatically spins free and bonus spins (for AGE, $GRAM, or Whitelist Pass).
 4. 🎁 **Mystery Box:** Automatically opens available mystery boxes and prize wheels.
 5. ⏳ **Secret Hourglass Hunt Auto-Collector:** Inspects hidden hourglass locations (`S.hunt.spots`), fetches secret drop codes directly from the server, and redeems them instantly.
@@ -17,8 +17,8 @@ The bot automates every daily interaction available in the My Age Telegram Mini 
 7. 🎯 **Tasks & Quests:** Automatically identifies claimable partner channels, website visits, and click quests, claiming points with human-like delays.
 8. 🏆 **Achievements Auto-Claim:** Detects completed milestones and claims the rewards.
 9. 🗳️ **DAO Community Polls:** Automatically casts votes on active community ballots.
-10. 📱 **Telegram Notifications:** Sends rich daily reports directly to your personal Telegram with points earned, balance, and activity summary.
-11. 🛡️ **Anti-Ban Protections:** Randomized jitter delays, realistic headers, HTTP/2 support, and HTTP/SOCKS5 proxy support.
+10. 📱 **Single Living Bubble Hub:** Updates one interactive Telegram dashboard in-place with an All-Accounts overview and live Vault/streak status (zero spam bubbles; only urgent auth/re-login failures send a one-off alert).
+11. 🛡️ **Anti-Ban Protections:** Concurrent staggered cross-account execution (shuffled action ordering + randomized startup/step jitter + per-proxy spacing locks), realistic TLS/Client-Hint fingerprints, HTTP/2 support, and HTTP/SOCKS5 proxy support.
 
 ---
 
