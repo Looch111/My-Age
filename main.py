@@ -35,6 +35,7 @@ from core.utils import (
     normalize_phone,
     normalize_proxy_url,
     pick_unused_proxy,
+    rebalance_account_proxies,
     resolve_bot_creds,
     resolve_routine_interval,
     update_env_values,
@@ -44,6 +45,7 @@ from bot import AccountWorker
 
 
 CONFIG_FILE = "config.json"
+PROXY_POOL_FILE = "proxies.txt"
 
 
 def _default_config() -> Dict[str, Any]:
@@ -161,9 +163,19 @@ def load_config() -> Dict[str, Any]:
             cfg = json.load(f)
         if not isinstance(cfg, dict):
             raise ValueError("Top-level config must be a JSON object")
-        if merge_config_defaults(cfg):
+        defaults_changed = merge_config_defaults(cfg)
+        reassigned = rebalance_account_proxies(cfg, pool_path=PROXY_POOL_FILE)
+        if defaults_changed or reassigned:
             atomic_write_json(CONFIG_FILE, cfg)
-            log.info(f"Updated '{CONFIG_FILE}' with new default settings (existing values preserved).")
+            if defaults_changed:
+                log.info(f"Updated '{CONFIG_FILE}' with new default settings (existing values preserved).")
+            if reassigned:
+                moves = ", ".join(
+                    f"{c['account']} ({c['old_host']} -> {c['new_host']})" for c in reassigned
+                )
+                log.info(
+                    f"🌐 Auto-rebalanced {len(reassigned)} proxy assignment(s) from {PROXY_POOL_FILE}: {moves}"
+                )
         return cfg
     except Exception as e:
         log.error(f"Failed to parse '{CONFIG_FILE}': {e}")
@@ -514,7 +526,9 @@ async def _resolve_qr_proxy_choice(
     """
     accounts = cfg.get("accounts", [])
     saved_proxy = normalize_proxy_url(accounts[link_idx].get("proxy")) if link_idx is not None else None
-    candidate_proxy = saved_proxy or pick_unused_proxy(cfg)
+    candidate_proxy = saved_proxy or pick_unused_proxy(
+        cfg, pool_path=PROXY_POOL_FILE, exclude_account_idx=link_idx
+    )
     tried_proxies = set()
 
     while True:
@@ -553,11 +567,16 @@ async def _resolve_qr_proxy_choice(
                 continue
             candidate_proxy = norm
         elif choice == "2":
-            remaining_pool = [p for p in load_proxy_pool() if p not in tried_proxies]
-            if remaining_pool:
-                candidate_proxy = remaining_pool[0]
-            else:
+            pool = load_proxy_pool(PROXY_POOL_FILE)
+            if not pool or all(p in tried_proxies for p in pool):
                 print("❌ No more untried proxies left in proxies.txt.")
+            else:
+                candidate_proxy = pick_unused_proxy(
+                    cfg,
+                    pool_path=PROXY_POOL_FILE,
+                    exclude_proxies=tried_proxies,
+                    exclude_account_idx=link_idx,
+                )
         else:
             return (saved_proxy or candidate_proxy), False
 

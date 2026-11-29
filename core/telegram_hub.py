@@ -22,6 +22,7 @@ from core.utils import (
     load_proxy_pool,
     normalize_proxy_url,
     pick_unused_proxy,
+    rebalance_account_proxies,
     upsert_account_record,
 )
 from core.wallet import short_wallet_address
@@ -900,21 +901,28 @@ class TelegramHub:
             _, acc = self._get_selected_account(cfg)
             if acc:
                 acc["proxy"] = None
+                acc["proxy_locked_direct"] = True
                 self.save_config(cfg)
-            await self.answer_callback_query(cb_id, "Proxy removed.")
+            await self.answer_callback_query(cb_id, "Proxy removed (direct mode).")
             await self.update_dashboard()
 
         elif data == "proxy_auto_assign":
             cfg = self.load_config()
-            _, acc = self._get_selected_account(cfg)
+            idx, acc = self._get_selected_account(cfg)
             if acc:
-                picked = pick_unused_proxy(cfg)
+                cur_norm = normalize_proxy_url(acc.get("proxy"))
+                picked = pick_unused_proxy(
+                    cfg,
+                    exclude_proxies={cur_norm} if cur_norm else None,
+                    exclude_account_idx=idx,
+                )
                 if not picked:
                     await self.answer_callback_query(cb_id, "Proxy pool is empty! Add proxies first.")
                     return
                 acc["proxy"] = picked
+                acc.pop("proxy_locked_direct", None)
                 self.save_config(cfg)
-                await self.answer_callback_query(cb_id, "Assigned proxy from pool!")
+                await self.answer_callback_query(cb_id, "Assigned unique proxy from pool!")
             else:
                 await self.answer_callback_query(cb_id)
             await self.update_dashboard()
@@ -996,6 +1004,7 @@ class TelegramHub:
             _, acc = self._get_selected_account(cfg)
             if acc:
                 acc["proxy"] = norm_proxy
+                acc.pop("proxy_locked_direct", None)
                 self.save_config(cfg)
             await self._cleanup_prompt(chat_id, msg_id)
             self.user_state = None
@@ -1014,6 +1023,10 @@ class TelegramHub:
                     "<i>(Send /cancel to abort)</i>"
                 )
                 return
+            if added > 0:
+                cfg = self.load_config()
+                if rebalance_account_proxies(cfg):
+                    self.save_config(cfg)
             await self._cleanup_prompt(chat_id)
             self.user_state = None
             self.active_view = "proxy"
@@ -1025,16 +1038,24 @@ class TelegramHub:
             clean_init = extract_init_data_from_url(text)
             cfg = self.load_config()
             target_uid = extract_tg_user_id(clean_init)
+            matched_idx: Optional[int] = None
+            matched_locked_direct = False
             existing_proxy = None
             existing_platform = "tdesktop"
             existing_ua = None
-            for existing in cfg.get("accounts", []):
+            for idx_e, existing in enumerate(cfg.get("accounts", [])):
                 if target_uid is not None and extract_tg_user_id(existing.get("init_data", "")) == target_uid:
+                    matched_idx = idx_e
+                    matched_locked_direct = bool(existing.get("proxy_locked_direct"))
                     existing_proxy = normalize_proxy_url(existing.get("proxy"))
                     existing_platform = existing.get("platform", "tdesktop")
                     existing_ua = existing.get("user_agent")
                     break
-            probe_proxy = existing_proxy or pick_unused_proxy(cfg)
+            probe_proxy = (
+                existing_proxy
+                if existing_proxy or matched_locked_direct
+                else pick_unused_proxy(cfg, exclude_account_idx=matched_idx)
+            )
 
             from core.api import MyAgeAPI
             from core.client import MyAgeClient

@@ -1,4 +1,5 @@
 import errno
+import ipaddress
 import json
 import math
 import os
@@ -311,22 +312,192 @@ def append_proxies_to_pool(raw_lines: str, pool_path: str = "proxies.txt") -> Tu
     return added, invalid
 
 
-def pick_unused_proxy(config: Dict[str, Any], pool_path: str = "proxies.txt") -> Optional[str]:
-    """Picks an unassigned proxy from proxies.txt, or falls back round-robin if all are used."""
+def extract_proxy_host_and_subnet(proxy_url: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Returns (lowercase hostname, IPv4 /24 subnet string or None) from a proxy URL.
+    Used to prevent accounts from sharing the same exit IP or /24 subnet.
+    """
+    norm = normalize_proxy_url(proxy_url) if proxy_url else None
+    if not norm:
+        return None, None
+    parsed = urllib.parse.urlparse(norm)
+    host = (parsed.hostname or "").strip().lower() or None
+    subnet: Optional[str] = None
+    if host:
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.version == 4:
+                subnet = ".".join(host.split(".")[:3]) + ".0/24"
+        except ValueError:
+            pass
+    return host, subnet
+
+
+def _collect_proxy_usage(
+    accounts: list[Dict[str, Any]],
+    exclude_account_idx: Optional[int] = None,
+) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, int], Dict[str, int], Dict[str, int]]:
+    enabled_hosts: Dict[str, int] = {}
+    enabled_subnets: Dict[str, int] = {}
+    all_urls: Dict[str, int] = {}
+    all_hosts: Dict[str, int] = {}
+    all_subnets: Dict[str, int] = {}
+
+    for idx, acc in enumerate(accounts):
+        if exclude_account_idx is not None and idx == exclude_account_idx:
+            continue
+        if not isinstance(acc, dict):
+            continue
+        norm = normalize_proxy_url(acc.get("proxy"))
+        if not norm:
+            continue
+        all_urls[norm] = all_urls.get(norm, 0) + 1
+        host, subnet = extract_proxy_host_and_subnet(norm)
+        is_enabled = acc.get("enabled", True)
+        if host:
+            all_hosts[host] = all_hosts.get(host, 0) + 1
+            if is_enabled:
+                enabled_hosts[host] = enabled_hosts.get(host, 0) + 1
+        if subnet:
+            all_subnets[subnet] = all_subnets.get(subnet, 0) + 1
+            if is_enabled:
+                enabled_subnets[subnet] = enabled_subnets.get(subnet, 0) + 1
+
+    return enabled_hosts, enabled_subnets, all_hosts, all_subnets, all_urls
+
+
+def _proxy_conflict_score(
+    proxy_url: Optional[str],
+    usage: Tuple[Dict[str, int], Dict[str, int], Dict[str, int], Dict[str, int], Dict[str, int]],
+) -> Tuple[int, int, int, int, int]:
+    """
+    Lower score = cleaner proxy. Prioritizes avoiding sharing an IP host first,
+    then avoiding sharing an IPv4 /24 subnet, then avoiding exact duplicate URLs.
+    """
+    norm = normalize_proxy_url(proxy_url) if proxy_url else None
+    if not norm:
+        return (999999, 999999, 999999, 999999, 999999)
+    enabled_hosts, enabled_subnets, all_hosts, all_subnets, all_urls = usage
+    host, subnet = extract_proxy_host_and_subnet(norm)
+    return (
+        enabled_hosts.get(host, 0) if host else 0,
+        enabled_subnets.get(subnet, 0) if subnet else 0,
+        all_hosts.get(host, 0) if host else 0,
+        all_subnets.get(subnet, 0) if subnet else 0,
+        all_urls.get(norm, 0),
+    )
+
+
+def pick_unused_proxy(
+    config: Dict[str, Any],
+    pool_path: str = "proxies.txt",
+    exclude_proxies: Optional[set[str]] = None,
+    exclude_account_idx: Optional[int] = None,
+) -> Optional[str]:
+    """
+    Picks the cleanest proxy from proxies.txt:
+    1) Unused host & unused /24 subnet
+    2) Unused host (if unique /24 subnets are exhausted)
+    3) Least-shared proxy when pool capacity is smaller than account count
+    """
     pool = load_proxy_pool(pool_path)
     if not pool:
         return None
+
     accounts = config.get("accounts") or []
-    used = {
+    usage = _collect_proxy_usage(accounts, exclude_account_idx=exclude_account_idx)
+    excluded = {
         norm
-        for acc in accounts
-        for norm in [normalize_proxy_url(acc.get("proxy"))]
+        for raw in (exclude_proxies or set())
+        for norm in [normalize_proxy_url(raw)]
         if norm
     }
-    for p in pool:
-        if p not in used:
-            return p
-    return pool[len(accounts) % len(pool)]
+    candidates = [p for p in pool if p not in excluded] or pool
+
+    best_idx = min(
+        range(len(candidates)),
+        key=lambda idx: (*_proxy_conflict_score(candidates[idx], usage), idx),
+    )
+    return candidates[best_idx]
+
+
+def rebalance_account_proxies(
+    config: Dict[str, Any],
+    pool_path: str = "proxies.txt",
+) -> list[Dict[str, str]]:
+    """
+    Non-destructively ensures no two accounts share the same proxy URL, IP host, or /24
+    subnet whenever proxies.txt has cleaner alternatives, and fills missing proxies
+    unless an account was explicitly set to direct mode ('proxy_locked_direct').
+    Returns a list of changes: [{'account': ..., 'old_host': ..., 'new_host': ...}, ...].
+    """
+    pool = load_proxy_pool(pool_path)
+    accounts = config.get("accounts") or []
+    if not pool or not accounts:
+        return []
+
+    ordered_indices = [
+        i for i, a in enumerate(accounts) if isinstance(a, dict) and a.get("enabled", True)
+    ] + [
+        i for i, a in enumerate(accounts) if isinstance(a, dict) and not a.get("enabled", True)
+    ]
+
+    claimed_urls: set[str] = set()
+    claimed_hosts: set[str] = set()
+    claimed_subnets: set[str] = set()
+    needs_repair: list[int] = []
+
+    for idx in ordered_indices:
+        acc = accounts[idx]
+        cur_norm = normalize_proxy_url(acc.get("proxy"))
+        if not cur_norm:
+            if not acc.get("proxy_locked_direct"):
+                needs_repair.append(idx)
+            continue
+        host, subnet = extract_proxy_host_and_subnet(cur_norm)
+        is_dup = (
+            (cur_norm in claimed_urls)
+            or (host is not None and host in claimed_hosts)
+            or (subnet is not None and subnet in claimed_subnets)
+        )
+        if is_dup:
+            needs_repair.append(idx)
+        else:
+            claimed_urls.add(cur_norm)
+            if host:
+                claimed_hosts.add(host)
+            if subnet:
+                claimed_subnets.add(subnet)
+
+    changes: list[Dict[str, str]] = []
+    for idx in needs_repair:
+        acc = accounts[idx]
+        cur_norm = normalize_proxy_url(acc.get("proxy"))
+        usage = _collect_proxy_usage(accounts, exclude_account_idx=idx)
+        cur_score = _proxy_conflict_score(cur_norm, usage)
+
+        exclude_set = {cur_norm} if cur_norm else None
+        best = pick_unused_proxy(
+            config,
+            pool_path=pool_path,
+            exclude_proxies=exclude_set,
+            exclude_account_idx=idx,
+        )
+        if not best or best == cur_norm:
+            continue
+        best_score = _proxy_conflict_score(best, usage)
+        if best_score < cur_score:
+            old_host, _ = extract_proxy_host_and_subnet(cur_norm)
+            new_host, _ = extract_proxy_host_and_subnet(best)
+            acc["proxy"] = best
+            acc.pop("proxy_locked_direct", None)
+            changes.append({
+                "account": acc.get("name", f"Account #{idx + 1}"),
+                "old_host": old_host or "Direct",
+                "new_host": new_host or "Proxy",
+            })
+
+    return changes
 
 
 def default_account_settings() -> Dict[str, Any]:
@@ -532,8 +703,9 @@ def upsert_account_record(
             acc["telethon"] = merged_tg
         if norm_proxy:
             acc["proxy"] = norm_proxy
-        elif auto_assign_proxy and not acc.get("proxy"):
-            acc["proxy"] = pick_unused_proxy(config)
+            acc.pop("proxy_locked_direct", None)
+        elif auto_assign_proxy and not acc.get("proxy") and not acc.get("proxy_locked_direct"):
+            acc["proxy"] = pick_unused_proxy(config, exclude_account_idx=matched_idx)
         return matched_idx
 
     if not norm_proxy and auto_assign_proxy:
