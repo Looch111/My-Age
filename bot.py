@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import html
 import json
 import os
 import random
@@ -246,7 +247,7 @@ class AccountWorker:
     async def _notify_auth_issue(self, reason: str) -> None:
         if self.notifier and self.notifier.enabled:
             await self.notifier.send_message(
-                f"⚠️ <b>Auth Alert — {self.name}</b>\n{reason}"
+                f"⚠️ <b>Auth Alert — {html.escape(str(self.name))}</b>\n{html.escape(str(reason))}"
             )
 
     def _init_fingerprint(self) -> str:
@@ -702,8 +703,8 @@ class AccountWorker:
             )
             if self.notifier and self.notifier.enabled:
                 await self.notifier.send_message(
-                    f"💎 <b>TON Wallet Connected — {self.name}</b>\n"
-                    f"Address: <code>{bound_addr}</code>\n"
+                    f"💎 <b>TON Wallet Connected — {html.escape(str(self.name))}</b>\n"
+                    f"Address: <code>{html.escape(str(bound_addr))}</code>\n"
                     f"<i>Seed backed up locally in sessions/wallets.json</i>"
                 )
             return {"status": "connected", "address": bound_addr}

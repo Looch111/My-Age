@@ -628,7 +628,7 @@ async def run_connect_wallets(
 
         if i < len(pending_accounts) - 1:
             delay = random.uniform(delay_min, delay_max)
-            log.debug(f"Waiting {delay:.1f}s before checking next account's wallet...")
+            log.info(f"⏳ [{i + 1}/{len(pending_accounts)}] Next wallet check in {delay:.0f}s...")
             await asyncio.sleep(delay)
 
     if print_summary and outcomes:

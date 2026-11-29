@@ -1,3 +1,4 @@
+import html
 import httpx
 from typing import Optional
 from core.logger import log
@@ -49,8 +50,9 @@ class TelegramNotifier:
         codes_redeemed: int
     ):
         diff = current_points - initial_points
+        safe_name = html.escape(str(account_name))
         msg = (
-            f"🚀 <b>My Age Daily Report — {account_name}</b>\n\n"
+            f"🚀 <b>My Age Daily Report — {safe_name}</b>\n\n"
             f"💰 <b>Total Balance:</b> <code>{current_points:,}</code> AGE (+{diff:,})\n"
             f"📅 <b>Daily Check-in:</b> {'+' + str(daily_reward) if daily_reward else 'Already claimed'}\n"
             f"🏦 <b>Vault Drip Claimed:</b> <code>+{vault_claimed:,}</code> AGE\n"
