@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import select
 import signal
 import sys
 import time
@@ -435,6 +436,75 @@ async def _prompt_line(prompt_text: str) -> str:
     return (await asyncio.to_thread(input, prompt_text)).strip()
 
 
+async def _prompt_line_with_timeout(
+    prompt_text: str,
+    timeout: Optional[float],
+    default: str = "",
+) -> Tuple[str, bool]:
+    """
+    Prompts on stdin cleanly. When timeout is provided on a readable fd, waits via
+    event-loop reader (no leaked background threads) and returns (default, True) on timeout.
+    """
+    if timeout is None:
+        return await _prompt_line(prompt_text), False
+
+    timeout_s = max(0.0, float(timeout))
+    if timeout_s <= 0.0:
+        print(f"{prompt_text}{default} (auto-continuing)")
+        return default, True
+
+    fd: Optional[int] = None
+    try:
+        fd = sys.stdin.fileno()
+    except Exception:
+        fd = None
+
+    if fd is None:
+        try:
+            res = await asyncio.wait_for(_prompt_line(prompt_text), timeout=timeout_s)
+            return res, False
+        except asyncio.TimeoutError:
+            print(f"{default} (auto-continuing)")
+            return default, True
+
+    print(prompt_text, end="", flush=True)
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+
+    def _on_stdin_ready() -> None:
+        ready.set()
+
+    added_reader = False
+    try:
+        loop.add_reader(fd, _on_stdin_ready)
+        added_reader = True
+    except (NotImplementedError, PermissionError, OSError):
+        added_reader = False
+
+    try:
+        if added_reader:
+            await asyncio.wait_for(ready.wait(), timeout=timeout_s)
+        else:
+            deadline = time.monotonic() + timeout_s
+            while True:
+                slice_s = min(0.25, max(0.01, deadline - time.monotonic()))
+                rlist, _, _ = await asyncio.to_thread(select.select, [fd], [], [], slice_s)
+                if rlist:
+                    break
+                if time.monotonic() >= deadline:
+                    raise asyncio.TimeoutError()
+        return sys.stdin.readline().strip(), False
+    except asyncio.TimeoutError:
+        print(f"{default} (auto-continuing)")
+        return default, True
+    finally:
+        if added_reader:
+            try:
+                loop.remove_reader(fd)
+            except Exception:
+                pass
+
+
 async def _resolve_qr_proxy_choice(
     link_idx: Optional[int], cfg: Dict[str, Any]
 ) -> Tuple[Optional[str], bool]:
@@ -711,8 +781,17 @@ async def run_interactive_startup(initial_config: Dict[str, Any]) -> None:
         ans = await _prompt_line("No accounts configured yet. Add account(s) via QR now? [Y/n]: ")
         want_qr = ans.lower() not in ("n", "no")
     else:
-        ans = await _prompt_line("Add or connect Telegram accounts via QR? [y/N]: ")
-        want_qr = ans.lower() in ("y", "yes")
+        prompt_timeout = float((cfg.get("intervals") or {}).get("startup_prompt_timeout_seconds", 10.0))
+        if prompt_timeout > 0:
+            secs_lbl = f"{int(prompt_timeout) if prompt_timeout.is_integer() else prompt_timeout:.1f}".rstrip("0").rstrip(".")
+            ans, _ = await _prompt_line_with_timeout(
+                f"Add or connect Telegram accounts via QR? [y/N] (auto-start in {secs_lbl}s): ",
+                timeout=prompt_timeout,
+                default="n",
+            )
+            want_qr = ans.lower() in ("y", "yes")
+        else:
+            want_qr = False
 
     if want_qr:
         await run_qr_onboarding(ask_start_at_end=False)
