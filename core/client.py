@@ -343,7 +343,7 @@ class MyAgeClient:
 
                 if status_code == 401:
                     err_msg = data.get("error", "Unauthorized / Session Expired")
-                    log.error(f"Auth Failure on {path}: {err_msg}")
+                    log.debug(f"Auth failure on {path}: {err_msg}")
                     raise MyAgeAPIError(f"Session Expired: {err_msg}", status_code=401, data=data)
 
                 if not (200 <= status_code < 300):

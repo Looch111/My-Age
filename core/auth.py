@@ -301,7 +301,7 @@ class TelethonAuth:
         if not self.is_configured:
             return None
 
-        log.info("Refreshing My Age initData via Telegram StringSession...")
+        log.debug("Refreshing My Age initData via Telegram StringSession...")
         client = self._build_client()
         try:
             await client.connect()
@@ -311,7 +311,7 @@ class TelethonAuth:
 
             init_data = await self.request_myage_webview(client, platform=self.platform)
             if init_data:
-                log.info("Successfully obtained fresh initData via Telethon!")
+                log.debug("Successfully obtained fresh initData via Telethon!")
                 return init_data
 
             log.warning("WebView response did not include valid tgWebAppData.")

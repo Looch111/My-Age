@@ -6,3 +6,4 @@ pydantic>=2.0.0
 telethon>=1.36.0
 pysocks>=1.7.1
 qrcode>=7.4.2
+pytoniq>=0.1.40

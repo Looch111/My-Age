@@ -19,9 +19,10 @@ from core.auth import (
     test_proxy_connectivity,
 )
 from core.client import MyAgeClient
-from core.logger import log
+from core.logger import log, set_console_verbosity
 from core.notifier import TelegramNotifier
 from core.telegram_hub import TelegramHub
+from core.wallet import short_wallet_address
 from core.utils import (
     atomic_write_json,
     extract_tg_user_id,
@@ -172,6 +173,35 @@ def load_config() -> Dict[str, Any]:
         sys.exit(1)
 
 
+def _has_connected_wallet(acc: Dict[str, Any]) -> bool:
+    """Returns True once an account has a cached connected TON wallet in config.json."""
+    w = acc.get("wallet") or {}
+    return bool(w.get("connected") or w.get("address"))
+
+
+def _print_startup_banner(cfg: Dict[str, Any]) -> None:
+    """Displays a concise single-screen status overview at startup."""
+    accounts = cfg.get("accounts", [])
+    enabled = [a for a in accounts if a.get("enabled", True)]
+    tg_linked = sum(1 for a in enabled if (a.get("telethon") or {}).get("session_str"))
+    wallets_linked = sum(1 for a in enabled if _has_connected_wallet(a))
+    pool_count = len(load_proxy_pool())
+    iv = cfg.get("intervals") or {}
+    interval_h = float(resolve_routine_interval(cfg)) / 3600.0
+    quiet_txt = (
+        f"{iv.get('quiet_hours_start', '00:00')}–{iv.get('quiet_hours_end', '06:00')} UTC+{iv.get('quiet_hours_tz_offset', 1)}"
+        if iv.get("quiet_hours_enabled", True)
+        else "Off"
+    )
+    print(
+        "\n⚡ MY AGE AUTOMATION\n"
+        f"  Accounts: {len(enabled)} enabled ({len(accounts)} total) · "
+        f"QR Auto-Refresh: {tg_linked}/{len(enabled)} · "
+        f"TON Wallets: {wallets_linked}/{len(enabled)}\n"
+        f"  Proxies: {pool_count} in pool · Interval: ~{interval_h:.1f}h · Quiet Hours: {quiet_txt}\n"
+    )
+
+
 async def run_single_round(
     accounts: List[Dict[str, Any]],
     notifier: Optional[TelegramNotifier] = None,
@@ -183,7 +213,7 @@ async def run_single_round(
     enabled_accounts = [a for a in accounts if a.get("enabled", True)]
     for acc in accounts:
         if not acc.get("enabled", True):
-            log.info(f"Skipping disabled account: {acc.get('name', 'Account')}")
+            log.debug(f"Skipping disabled account: {acc.get('name', 'Account')}")
 
     random.shuffle(enabled_accounts)
     _audit_shared_infrastructure(enabled_accounts)
@@ -198,14 +228,14 @@ async def run_single_round(
             res = await worker.run_cycle()
             results.append({"account": acc.get("name"), "result": res})
         except Exception as e:
-            log.error(f"Error during cycle for {acc.get('name')}: {e}", exc_info=True)
+            log.error(f"Error during cycle for {acc.get('name')}: {e}")
         finally:
             await worker.close()
 
         # Spread out requests across accounts to avoid burst correlation
         if i < len(enabled_accounts) - 1:
             delay = random.uniform(delay_min, delay_max)
-            log.info(f"Waiting {delay:.1f}s before processing next account...")
+            log.debug(f"Waiting {delay:.1f}s before processing next account...")
             await asyncio.sleep(delay)
 
     return results
@@ -230,13 +260,11 @@ async def run_daemon(config: Dict[str, Any]):
             pass
 
     if bot_token and chat_id:
-        log.info("📱 Launching Telegram Living Bubble Hub...")
         hub = TelegramHub(bot_token, chat_id, bot_orchestrator=True)
         poller_task = asyncio.create_task(hub.run_polling())
+        log.info(f"🚀 Daemon & Telegram Hub active · interval ~{routine_interval / 3600:.1f}h")
     else:
-        log.info("ℹ️ Telegram Bot Token or Chat ID not configured. Running in headless scheduler mode.")
-
-    log.info(f"🚀 My Age Automation Daemon active. Scheduled interval: {routine_interval / 3600:.1f} hours.")
+        log.info(f"🚀 Headless daemon active (no Telegram Hub configured) · interval ~{routine_interval / 3600:.1f}h")
 
     empty_logged = False
     try:
@@ -303,7 +331,7 @@ async def run_daemon(config: Dict[str, Any]):
                 await hub.update_dashboard()
 
             hours = sleep_time / 3600
-            log.info(f"💤 All accounts processed. Sleeping for {hours:.2f} hours until next round...")
+            log.info(f"💤 Round complete · next run in {hours:.2f}h")
 
             # Sleep in 5-second intervals to respond quickly if paused or stopped
             sleep_end = time.time() + sleep_time
@@ -406,7 +434,7 @@ async def _resolve_qr_proxy_choice(
             return (saved_proxy or candidate_proxy), False
 
 
-async def run_qr_onboarding() -> bool:
+async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
     """
     Interactive multi-account terminal QR-code onboarding wizard.
     Returns True if the user chooses to start the 24/7 daemon right afterwards.
@@ -543,18 +571,130 @@ async def run_qr_onboarding() -> bool:
             f"({scanned_phone or expected_phone or 'No phone'}) | Fresh initData: {init_status}"
         )
 
+    if not ask_start_at_end:
+        return True
     _print_accounts_status(cfg)
     launch = await _prompt_line("\nStart 24/7 daemon & Telegram Hub monitoring now? [Y/n]: ")
     return launch.lower() not in ("n", "no")
 
 
+async def run_connect_wallets(
+    accounts: List[Dict[str, Any]],
+    notifier: Optional[TelegramNotifier] = None,
+    full_config: Optional[Dict[str, Any]] = None,
+    only_pending: bool = True,
+    print_summary: bool = True,
+) -> List[Dict[str, Any]]:
+    """
+    Connects unique TON WalletV4R2 wallets (with ton_proof verification) strictly for
+    enabled accounts not yet marked as connected in config.json. Previously connected
+    accounts are skipped immediately with zero HTTP checks.
+    """
+    enabled_accounts = [a for a in accounts if a.get("enabled", True)]
+    skipped_cached = 0
+    pending_accounts: List[Dict[str, Any]] = []
+    for acc in enabled_accounts:
+        if not acc.get("settings", {}).get("auto_wallet", True):
+            continue
+        if only_pending and _has_connected_wallet(acc):
+            skipped_cached += 1
+            continue
+        pending_accounts.append(acc)
+
+    if not pending_accounts:
+        if print_summary:
+            log.info(f"💎 TON wallets already linked ({skipped_cached}/{len(enabled_accounts)} cached; skipped).")
+        return []
+
+    random.shuffle(pending_accounts)
+    _audit_shared_infrastructure(pending_accounts)
+
+    intervals = (full_config or {}).get("intervals") or {}
+    delay_min = float(intervals.get("account_delay_min_seconds", 45.0))
+    delay_max = max(delay_min, float(intervals.get("account_delay_max_seconds", 135.0)))
+
+    outcomes: List[Dict[str, Any]] = []
+    for i, acc in enumerate(pending_accounts):
+        acc_name = acc.get("name", "Account")
+        worker = AccountWorker(acc, notifier=notifier, full_config=full_config, config_file=CONFIG_FILE)
+        try:
+            res = await worker.connect_wallet_if_needed()
+            outcomes.append({"account": acc_name, **res})
+        except Exception as e:
+            log.error(f"Error connecting wallet for {acc_name}: {e}")
+            outcomes.append({"account": acc_name, "status": "error", "error": str(e)})
+        finally:
+            await worker.close()
+
+        if i < len(pending_accounts) - 1:
+            delay = random.uniform(delay_min, delay_max)
+            log.debug(f"Waiting {delay:.1f}s before checking next account's wallet...")
+            await asyncio.sleep(delay)
+
+    if print_summary and outcomes:
+        summary_lines = [
+            f"  • {item['account']}: {item.get('status', 'error')} ({short_wallet_address(item.get('address')) if item.get('address') else item.get('error', '-')})"
+            for item in outcomes
+        ]
+        log.info("💎 Wallet sync finished:\n" + "\n".join(summary_lines))
+    return outcomes
+
+
+async def run_interactive_startup(initial_config: Dict[str, Any]) -> None:
+    """
+    Unified single-command interactive entry: optional QR account addition ->
+    wallet link pass strictly for accounts lacking a cached wallet -> 24/7 Hub daemon.
+    """
+    cfg = initial_config
+    _print_startup_banner(cfg)
+
+    accounts = cfg.get("accounts", [])
+    if not accounts:
+        ans = await _prompt_line("No accounts configured yet. Add account(s) via QR now? [Y/n]: ")
+        want_qr = ans.lower() not in ("n", "no")
+    else:
+        ans = await _prompt_line("Add or connect Telegram accounts via QR? [y/N]: ")
+        want_qr = ans.lower() in ("y", "yes")
+
+    if want_qr:
+        await run_qr_onboarding(ask_start_at_end=False)
+        cfg = load_config()
+        accounts = cfg.get("accounts", [])
+
+    enabled = [a for a in accounts if a.get("enabled", True)]
+    cached_count = sum(1 for a in enabled if _has_connected_wallet(a))
+    pending = [
+        a for a in enabled
+        if a.get("settings", {}).get("auto_wallet", True) and not _has_connected_wallet(a)
+    ]
+    if pending:
+        log.info(f"💎 Linking TON wallets for {len(pending)} unconnected account(s) ({cached_count} already linked, skipped)...")
+        bot_token, chat_id = resolve_bot_creds(cfg)
+        notifier = TelegramNotifier(bot_token, chat_id) if (bot_token and chat_id) else None
+        await run_connect_wallets(accounts, notifier=notifier, full_config=cfg, only_pending=True, print_summary=True)
+        cfg = load_config()
+    elif enabled:
+        log.debug(f"All {cached_count} enabled account(s) already have connected wallets cached; skipped.")
+
+    await run_daemon(cfg)
+
+
 def main():
     parser = argparse.ArgumentParser(description="My Age Telegram Mini App Automation Tool")
     parser.add_argument("--login", action="store_true", help="Connect Telegram accounts interactively via QR code")
+    parser.add_argument(
+        "--connect-wallets",
+        action="store_true",
+        help="Generate & connect unique TON wallets (ton_proof) for unconnected accounts",
+    )
     parser.add_argument("--once", action="store_true", help="Run a single automation round and exit")
     parser.add_argument("--daemon", action="store_true", help="Run continuously in background with Telegram Hub")
     parser.add_argument("--account", type=str, help="Run only for a specific account name")
+    parser.add_argument("--verbose", action="store_true", help="Show detailed debug logs on terminal")
     args = parser.parse_args()
+
+    if args.verbose:
+        set_console_verbosity(True)
 
     if args.login:
         try:
@@ -576,12 +716,25 @@ def main():
             log.error(f"Account '{args.account}' not found in configuration.")
             sys.exit(1)
 
+    if args.connect_wallets:
+        bot_token, chat_id = resolve_bot_creds(config)
+        notifier = TelegramNotifier(bot_token, chat_id) if (bot_token and chat_id) else None
+        asyncio.run(run_connect_wallets(config.get("accounts", []), notifier=notifier, full_config=config, only_pending=True))
+        return
+
     if args.once:
-        log.info("Running in Single-Run Mode (--once)...")
+        log.info("Running single automation round (--once)...")
         asyncio.run(run_single_round(config.get("accounts", []), full_config=config))
-    else:
-        # Default or --daemon runs 24/7 with Telegram Hub
+        return
+
+    if args.daemon or args.account or not sys.stdin.isatty():
         asyncio.run(run_daemon(config))
+        return
+
+    try:
+        asyncio.run(run_interactive_startup(config))
+    except KeyboardInterrupt:
+        print("\nStopped.")
 
 
 if __name__ == "__main__":

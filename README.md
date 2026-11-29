@@ -33,7 +33,8 @@ My_Age/
 │   ├── logger.py        # Rich terminal & rotating file logging
 │   ├── notifier.py      # Optional Telegram Bot notifications
 │   ├── telegram_hub.py  # Single-message "Living Bubble" Telegram dashboard
-│   └── utils.py         # Atomic JSON, proxy pool & initData helpers
+│   ├── utils.py         # Atomic JSON, proxy pool & initData helpers
+│   └── wallet.py        # TON WalletV4R2 generation, seed vault & ton_proof signing
 ├── bot.py               # Account worker & task orchestrator
 ├── main.py              # CLI entry point (single-run & 24/7 daemon)
 ├── .env                 # Secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (gitignored)
@@ -133,22 +134,17 @@ Instead of cluttering your chat with constant new messages, the entire automatio
 
 ## 🏃 Running the Bot
 
-### Connect Accounts via QR Code (Auto-Refresh 24/7)
-To avoid manual 24h `initData` refreshes, connect as many accounts as you want in terminal via Telegram QR login (`Settings → Devices → Link Desktop Device`), then start the daemon:
+### One-Command Launch (Recommended)
+Run a single command to view compact status, optionally add/link Telegram accounts via QR (`y`/`N`), automatically bind TON wallets only for unconnected accounts (skipping already-connected ones cleanly), and enter 24/7 Telegram Hub monitoring:
 ```bash
-.venv/bin/python main.py --login
+.venv/bin/python main.py
 ```
 
-### Run Once (Test Mode)
-To run a single round right now and see the output:
-```bash
-.venv/bin/python main.py --once
-```
-
-### Run 24/7 in Background
-```bash
-.venv/bin/python main.py --daemon
-```
+### Advanced / Headless Flags
+- **Docker / Systemd / Non-interactive:** `.venv/bin/python main.py --daemon`
+- **Single round only:** `.venv/bin/python main.py --once`
+- **Verbose terminal debug output:** `.venv/bin/python main.py --verbose` (full debug logs are always written to `logs/myage.log`)
+- **Direct QR / Wallet helpers:** `.venv/bin/python main.py --login` or `.venv/bin/python main.py --connect-wallets`
 
 ---
 

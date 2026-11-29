@@ -20,6 +20,7 @@ from core.utils import (
     pick_unused_proxy,
     upsert_account_record,
 )
+from core.wallet import short_wallet_address
 
 
 class TelegramHub:
@@ -119,6 +120,7 @@ class TelegramHub:
                 "hunt_found": st.get("hunt_found", 0),
                 "hunt_total": st.get("hunt_total", 10),
                 "boss_status": st.get("boss_status", "Standby"),
+                "wallet": st.get("wallet"),
                 "last_error": None,
             }
         else:
@@ -135,6 +137,7 @@ class TelegramHub:
         self.record_account_result(
             account_name,
             {
+                "success": True,
                 "final_points": points,
                 "stats": {
                     "daily_claimed": not session_resp.get("daily", {}).get("ready", True),
@@ -144,6 +147,7 @@ class TelegramHub:
                     "hunt_found": session_resp.get("hunt", {}).get("found", 0),
                     "hunt_total": session_resp.get("hunt", {}).get("total", 10),
                     "boss_status": "Live" if (session_resp.get("boss") or {}).get("status") == "live" else "Event Ended",
+                    "wallet": u.get("wallet"),
                 },
             },
         )
@@ -289,10 +293,14 @@ class TelegramHub:
                 else:
                     auth_str = f"🟡 Manual initData ({rem_hours:.1f}h left)"
 
+            wallet_raw = summary.get("wallet") or (acc.get("wallet") or {}).get("address")
+            wallet_str = short_wallet_address(wallet_raw)
+
             disabled_tag = " <i>(Disabled)</i>" if not acc.get("enabled", True) else ""
             lines.append(f"👤 <b>{safe_name}</b>" + (f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else "") + disabled_tag)
             lines.append(f"├ 💰 <b>Balance:</b> <code>{points_str}</code>")
             lines.append(f"├ 🔐 <b>Session:</b> {auth_str}")
+            lines.append(f"├ 💎 <b>TON Wallet:</b> <code>{html.escape(wallet_str)}</code>")
             lines.append(f"├ 📅 <b>Daily Streak:</b> {streak_str}")
             lines.append(f"├ 🏦 <b>Vault Drip:</b> {vault_str}")
             lines.append(f"├ ⏳ <b>Hourglass Codes:</b> {codes_str}")
@@ -386,9 +394,10 @@ class TelegramHub:
                 {"text": f"Boss Raids: {icon(s.get('auto_boss', True))}", "callback_data": "tog:auto_boss"},
             ],
             [
+                {"text": f"Auto-Wallet: {icon(s.get('auto_wallet', True))}", "callback_data": "tog:auto_wallet"},
                 {"text": f"Auto-Join TG: {icon(s.get('auto_join_channels', False))}", "callback_data": "tog:auto_join_channels"},
-                {"text": proxy_label, "callback_data": "view_proxy"},
             ],
+            [{"text": proxy_label, "callback_data": "view_proxy"}],
             [
                 {"text": "🗑️ Remove Account", "callback_data": "view_confirm_delete"},
                 {"text": "◀ Back to Hub", "callback_data": "view_main"},
@@ -864,7 +873,7 @@ class TelegramHub:
 
     async def run_polling(self):
         """Long-polling loop for Telegram updates."""
-        log.info("📡 Telegram Hub polling engine started...")
+        log.debug("Telegram Hub polling engine started.")
         offset = 0
         await self.update_dashboard()
 

@@ -18,6 +18,13 @@ from core.utils import (
     normalize_proxy_url,
     set_cooldown,
 )
+from core.wallet import (
+    build_ton_proof,
+    get_or_create_account_wallet,
+    has_ton_wallet_support,
+    load_wallet_vault,
+    short_wallet_address,
+)
 
 
 class AccountWorker:
@@ -31,11 +38,13 @@ class AccountWorker:
         full_config: Optional[Dict[str, Any]] = None,
         config_file: str = "config.json",
         cooldown_file: str = "sessions/cooldowns.json",
+        wallet_file: str = "sessions/wallets.json",
     ):
         self.config = account_config
         self.full_config = full_config
         self.config_file = config_file
         self.cooldown_file = cooldown_file
+        self.wallet_file = wallet_file
         self.name = account_config.get("name", "Account")
         self.notifier = notifier
 
@@ -54,6 +63,7 @@ class AccountWorker:
         self.auto_tag = self.settings.get("auto_tag", True)
         self.auto_bio = self.settings.get("auto_bio", True)
         self.auto_join_channels = self.settings.get("auto_join_channels", False)
+        self.auto_wallet = self.settings.get("auto_wallet", True)
         self.boss_min_charges = self.settings.get("boss_min_charges", 10)
         self.auto_tower = self.settings.get("auto_tower", False)
         self.tower_stake = self.settings.get("tower_stake", 1000)
@@ -124,36 +134,103 @@ class AccountWorker:
             return reward
         except MyAgeAPIError as e:
             if e.status_code == 400:
-                log.info(f"[{self.name}] {label} skipped: {e} ({missing_hint})")
+                log.debug(f"[{self.name}] {label} skipped: {e} ({missing_hint})")
                 if cooldown_key:
                     set_cooldown(self._acct_key, cooldown_key, 20 * 3600, cooldown_file=self.cooldown_file)
             else:
                 log.warning(f"[{self.name}] {label} check failed: {e}")
             return 0
 
-    def _persist_refreshed_init_data(self, fresh_data: str) -> None:
-        """Atomically writes refreshed init_data back to config.json so it survives restarts."""
-        self.config["init_data"] = fresh_data
+    def _matches_config_account(self, acc: Dict[str, Any], target_uid: Optional[int] = None) -> bool:
+        uid = (
+            target_uid
+            if target_uid is not None
+            else (
+                extract_tg_user_id(self.client.init_data)
+                or (self.config.get("telethon") or {}).get("tg_id")
+            )
+        )
+        existing_uid = extract_tg_user_id(acc.get("init_data", "")) or (acc.get("telethon") or {}).get("tg_id")
+        acc_session = (self.config.get("telethon") or {}).get("session_str")
+        same_uid = uid is not None and existing_uid == uid
+        same_session = bool(acc_session and (acc.get("telethon") or {}).get("session_str") == acc_session)
+        return same_uid or same_session or acc.get("name") == self.name
+
+    def _update_config_account(self, mutator, target_uid: Optional[int] = None, label: str = "config") -> None:
         if not self.config_file or not os.path.exists(self.config_file):
             return
         try:
             with open(self.config_file, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-            target_uid = extract_tg_user_id(fresh_data)
-            acc_session = (self.config.get("telethon") or {}).get("session_str")
             updated = False
             for acc in cfg.get("accounts", []):
-                existing_uid = extract_tg_user_id(acc.get("init_data", "")) or (acc.get("telethon") or {}).get("tg_id")
-                same_uid = target_uid is not None and existing_uid == target_uid
-                same_session = acc_session and (acc.get("telethon") or {}).get("session_str") == acc_session
-                if same_uid or same_session or acc.get("name") == self.name:
-                    acc["init_data"] = fresh_data
+                if self._matches_config_account(acc, target_uid=target_uid):
+                    mutator(acc)
                     updated = True
                     break
             if updated:
                 atomic_write_json(self.config_file, cfg)
         except Exception as e:
-            log.debug(f"[{self.name}] Could not persist refreshed init_data: {e}")
+            log.debug(f"[{self.name}] Could not persist {label}: {e}")
+
+    def _persist_refreshed_init_data(self, fresh_data: str) -> None:
+        """Atomically writes refreshed init_data back to config.json so it survives restarts."""
+        self.config["init_data"] = fresh_data
+        target_uid = extract_tg_user_id(fresh_data)
+        self._update_config_account(
+            lambda acc: acc.__setitem__("init_data", fresh_data),
+            target_uid=target_uid,
+            label="refreshed init_data",
+        )
+
+    @staticmethod
+    def _has_connected_wallet_cached(acc_cfg: Dict[str, Any]) -> bool:
+        """Returns True when config.json already records a connected TON wallet."""
+        w = acc_cfg.get("wallet") or {}
+        return bool(w.get("connected") or w.get("address"))
+
+    def _persist_wallet_info(self, friendly_addr: str, raw_addr: str = "", version: str = "v4r2") -> None:
+        """Saves public TON wallet metadata to config.json (never stores mnemonic there)."""
+        existing = dict(self.config.get("wallet") or {})
+        wallet_meta: Dict[str, Any] = {
+            "address": friendly_addr,
+            "connected": True,
+            "version": existing.get("version") or version,
+        }
+        if raw_addr or existing.get("raw_address"):
+            wallet_meta["raw_address"] = raw_addr or existing["raw_address"]
+        if existing.get("mnemonic"):
+            wallet_meta["mnemonic"] = existing["mnemonic"]
+
+        self.config["wallet"] = wallet_meta
+        self._update_config_account(
+            lambda acc: acc.__setitem__("wallet", dict(wallet_meta)),
+            label="wallet info",
+        )
+
+    def _collect_other_wallet_addresses(self) -> set[str]:
+        """Collects TON wallet addresses belonging to other accounts so addresses never collide."""
+        used: set[str] = set()
+        if self.config_file and os.path.exists(self.config_file):
+            try:
+                with open(self.config_file, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                for acc in cfg.get("accounts", []):
+                    if self._matches_config_account(acc):
+                        continue
+                    w = acc.get("wallet") or {}
+                    for k in ("address", "raw_address", "friendly_address"):
+                        if w.get(k):
+                            used.add(str(w[k]).strip().lower())
+            except Exception:
+                pass
+        for key, w_entry in load_wallet_vault(self.wallet_file).items():
+            if key == self._acct_key or not isinstance(w_entry, dict):
+                continue
+            for k in ("address", "raw_address", "friendly_address"):
+                if w_entry.get(k):
+                    used.add(str(w_entry[k]).strip().lower())
+        return used
 
     async def _refresh_init_data_via_telethon(self) -> bool:
         """Requests fresh initData from @MyAgeApp WebView via saved Telethon StringSession."""
@@ -190,14 +267,14 @@ class AccountWorker:
         refresh_after = float(intervals.get("init_data_refresh_seconds", 72000))  # 20h default
 
         if self._is_auth_paused() and not self.telethon.is_configured:
-            log.info(f"[{self.name}] Auth paused (expired manual initData); waiting for --login or new initData.")
+            log.debug(f"[{self.name}] Auth paused (expired manual initData); waiting for QR login or fresh initData.")
             return False
 
         if not self.client.init_data:
             if await self._refresh_init_data_via_telethon():
                 set_cooldown(self._acct_key, "auth_paused", 0, cooldown_file=self.cooldown_file)
                 return True
-            msg = "No valid initData or Telethon session. Link via 'python main.py --login' or Telegram Hub."
+            msg = "No valid initData or Telethon session. Run startup QR prompt or paste initData in Telegram Hub."
             log.error(f"[{self.name}] {msg}")
             set_cooldown(
                 self._acct_key,
@@ -211,7 +288,7 @@ class AccountWorker:
 
         age_secs = init_data_age_seconds(self.client.init_data)
         if age_secs is not None and age_secs >= refresh_after and self.telethon.is_configured:
-            log.info(
+            log.debug(
                 f"[{self.name}] initData is {age_secs / 3600:.1f}h old (>= {refresh_after / 3600:.0f}h); "
                 "proactively refreshing via Telethon..."
             )
@@ -241,7 +318,7 @@ class AccountWorker:
     async def _run_daily(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         daily_state = session_resp.get("daily", {})
         if daily_state.get("ready"):
-            log.info(f"[{self.name}] Claiming Daily streak reward...")
+            log.debug(f"[{self.name}] Claiming Daily streak reward...")
             try:
                 daily_res = await self.api.claim_daily()
                 stats["daily_reward"] = daily_res.get("reward", 0)
@@ -252,27 +329,30 @@ class AccountWorker:
             except MyAgeAPIError as e:
                 log.warning(f"[{self.name}] Daily check-in failed: {e}")
         else:
-            log.info(f"[{self.name}] Daily check-in already claimed for today.")
+            log.debug(f"[{self.name}] Daily check-in already claimed for today.")
 
     async def _run_vault(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         est_amount = self._estimate_vault_amount(session_resp)
         if est_amount is not None and est_amount < 1:
-            log.info(f"[{self.name}] 🏦 Vault empty (0 AGE accumulated yet). Skipping claim.")
+            log.debug(f"[{self.name}] 🏦 Vault empty (0 AGE accumulated yet). Skipping claim.")
             return
         try:
             v_res = await self.api.claim_vault()
             claimed_amt = v_res.get("amount", 0)
             stats["vault_claimed"] = claimed_amt
-            log.info(f"[{self.name}] 🏦 Vault claimed! -> +{claimed_amt:,} AGE")
+            if claimed_amt > 0:
+                log.info(f"[{self.name}] 🏦 Vault claimed! -> +{claimed_amt:,} AGE")
+            else:
+                log.debug(f"[{self.name}] Vault returned +0 AGE.")
         except MyAgeAPIError as e:
-            log.info(f"[{self.name}] Vault note: {e}")
+            log.debug(f"[{self.name}] Vault note: {e}")
 
     async def _run_spin_and_mystery(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         if self.auto_spin:
             spin_state = session_resp.get("spin", {})
             can_spin = spin_state.get("ready") or (spin_state.get("bonus", 0) > 0)
             while can_spin:
-                log.info(f"[{self.name}] 🎰 Spinning wheel of fortune...")
+                log.debug(f"[{self.name}] 🎰 Spinning wheel of fortune...")
                 try:
                     s_res = await self.api.spin()
                     stats["spins_count"] += 1
@@ -282,13 +362,13 @@ class AccountWorker:
                     can_spin = bonus_left > 0
                     await asyncio.sleep(random.uniform(2.5, 4.5))
                 except MyAgeAPIError as e:
-                    log.warning(f"[{self.name}] Spin ended: {e}")
+                    log.debug(f"[{self.name}] Spin ended: {e}")
                     break
 
         if self.auto_mystery:
             mystery_state = session_resp.get("mystery", {})
             if mystery_state.get("ready") or (mystery_state.get("bonus", 0) > 0):
-                log.info(f"[{self.name}] 🎁 Opening mystery box...")
+                log.debug(f"[{self.name}] 🎁 Opening mystery box...")
                 try:
                     m_res = await self.api.mystery()
                     win_desc = self._format_wheel_reward(m_res, mystery_state)
@@ -301,28 +381,28 @@ class AccountWorker:
         found = stats["hunt_found"]
         total = stats["hunt_total"]
         spots = list(session_resp.get("hunt", {}).get("spots", []))
-        log.info(f"[{self.name}] ⏳ Hourglass Hunt Progress: {found}/{total} codes found.")
+        log.debug(f"[{self.name}] ⏳ Hourglass Hunt Progress: {found}/{total} codes found.")
         if spots:
             random.shuffle(spots)
-            log.info(f"[{self.name}] ⏳ Found {len(spots)} active hidden hourglasses today: {spots}")
+            log.debug(f"[{self.name}] ⏳ Found {len(spots)} active hidden hourglasses today: {spots}")
             for spot in spots:
                 try:
                     code_res = await self.api.find_hunt_code(spot)
                     code = code_res.get("code")
                     if code:
-                        log.info(f"[{self.name}] Found secret code '{code}' at spot '{spot}'. Redeeming...")
+                        log.debug(f"[{self.name}] Found secret code '{code}' at spot '{spot}'. Redeeming...")
                         await asyncio.sleep(random.uniform(2.0, 4.5))
                         await self.api.redeem_code(code)
                         stats["codes_redeemed"] += 1
                         stats["hunt_found"] += 1
-                        log.info(f"[{self.name}] 🎉 Code redeemed successfully!")
+                        log.info(f"[{self.name}] 🎉 Hourglass code redeemed! ({stats['hunt_found']}/{total})")
                 except MyAgeAPIError as e:
                     log.debug(f"[{self.name}] Hunt spot '{spot}' error: {e}")
                 await asyncio.sleep(random.uniform(1.8, 4.0))
         elif found >= total:
-            log.info(f"[{self.name}] 🏆 All {total}/{total} secret codes have been collected! Secret gifts unlocked.")
+            log.debug(f"[{self.name}] 🏆 All {total}/{total} secret codes have been collected!")
         else:
-            log.info(f"[{self.name}] No new hourglasses hidden right now. Next batch will appear tomorrow.")
+            log.debug(f"[{self.name}] No new hourglasses hidden right now.")
 
     async def _run_boss(self, _session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         try:
@@ -331,21 +411,21 @@ class AccountWorker:
             if not boss or boss.get("status") != "live":
                 stats["boss_status"] = "Event Ended"
                 title = (boss and boss.get("title")) or "Previous Boss"
-                log.info(f"[{self.name}] ⚔️ Boss Status: No live boss fight right now ({title} is defeated / event ended).")
+                log.debug(f"[{self.name}] ⚔️ Boss Status: No live boss fight right now ({title}).")
             else:
                 stats["boss_status"] = "Live"
                 me_boss = boss.get("me", {})
                 charges = me_boss.get("charges", 0) + me_boss.get("bonus", 0)
-                log.info(f"[{self.name}] ⚔️ Boss Status: {charges} charges available (Threshold: {self.boss_min_charges})")
+                log.debug(f"[{self.name}] ⚔️ Boss Status: {charges} charges available (Threshold: {self.boss_min_charges})")
                 if charges >= self.boss_min_charges:
                     while charges > 0:
                         batch = min(10, charges)
-                        log.info(f"[{self.name}] Attacking boss with batch of {batch} hits...")
+                        log.debug(f"[{self.name}] Attacking boss with batch of {batch} hits...")
                         await self.api.attack_boss(batch)
                         stats["boss_hits"] += batch
                         charges -= batch
                         await asyncio.sleep(random.uniform(1.5, 2.8))
-                    log.info(f"[{self.name}] Completed boss raid attacks! Total hits: {stats['boss_hits']}")
+                    log.info(f"[{self.name}] ⚔️ Boss raid attacks: {stats['boss_hits']} hits")
         except MyAgeAPIError as e:
             log.warning(f"[{self.name}] Boss attack note: {e}")
 
@@ -383,7 +463,7 @@ class AccountWorker:
 
             if actionable:
                 random.shuffle(actionable)
-                log.info(f"[{self.name}] Found {len(actionable)} actionable quests...")
+                log.debug(f"[{self.name}] Found {len(actionable)} actionable quests...")
                 for mode, task in actionable:
                     t_id = task.get("id")
                     t_title = task.get("title", t_id)
@@ -394,7 +474,7 @@ class AccountWorker:
                             log.debug(f"[{self.name}] Channel task '{t_title}' in 24h verify cooldown. Skipping.")
                             continue
                         if self.auto_join_channels and self.telethon.is_configured and task.get("url"):
-                            log.info(f"[{self.name}] Joining channel for task '{t_title}'...")
+                            log.debug(f"[{self.name}] Joining channel for task '{t_title}'...")
                             if await self.telethon.join_channel(task["url"]):
                                 await asyncio.sleep(random.uniform(3.0, 6.0))
                         elif not self.auto_join_channels:
@@ -402,13 +482,13 @@ class AccountWorker:
 
                     try:
                         if mode == "offer":
-                            log.info(f"[{self.name}] Activating game quest: {t_title}...")
+                            log.debug(f"[{self.name}] Activating game quest: {t_title}...")
                             await self.api.claim_task(t_id, action="play")
                             await asyncio.sleep(random.uniform(2.0, 4.0))
                             continue
 
                         if mode == "drama" and not task.get("opened"):
-                            log.info(f"[{self.name}] Watching drama quest: {t_title}...")
+                            log.debug(f"[{self.name}] Watching drama quest: {t_title}...")
                             await self.api.claim_task(t_id, action="watch")
                             await asyncio.sleep(random.uniform(4.0, 7.5))
 
@@ -420,9 +500,9 @@ class AccountWorker:
                         for p in range(needed_presses):
                             current_step = done_presses + p + 1
                             if req_presses > 1:
-                                log.info(f"[{self.name}] Task '{t_title}': sending click {current_step}/{req_presses}...")
+                                log.debug(f"[{self.name}] Task '{t_title}': sending click {current_step}/{req_presses}...")
                             else:
-                                log.info(f"[{self.name}] Attempting task: {t_title}...")
+                                log.debug(f"[{self.name}] Attempting task: {t_title}...")
 
                             t_res = await self.api.claim_task(t_id)
                             task_obj = t_res.get("task", {})
@@ -434,7 +514,7 @@ class AccountWorker:
                             await asyncio.sleep(random.uniform(2.5, 4.8))
 
                         if not completed:
-                            log.info(f"[{self.name}] Task '{t_title}' awaiting verification.")
+                            log.debug(f"[{self.name}] Task '{t_title}' awaiting verification.")
                             if mode == "channel":
                                 set_cooldown(self._acct_key, f"channel:{t_id}", 86400, cooldown_file=self.cooldown_file)
                     except MyAgeAPIError as e:
@@ -452,7 +532,7 @@ class AccountWorker:
             ready_ach = [a for a in ach_list if (a.get("done") or a.get("ready")) and not a.get("claimed")]
             if ready_ach:
                 random.shuffle(ready_ach)
-                log.info(f"[{self.name}] Found {len(ready_ach)} achievements ready to claim!")
+                log.debug(f"[{self.name}] Found {len(ready_ach)} achievements ready to claim!")
                 for ach in ready_ach:
                     k = ach.get("key")
                     try:
@@ -524,18 +604,15 @@ class AccountWorker:
                 except Exception:
                     pass
 
-    async def run_cycle(self) -> Dict[str, Any]:
-        """
-        Executes a complete routine cycle for this account with randomized task ordering.
-        """
-        log.info(f"[{self.name}] Starting routine cycle...")
-
+    async def _load_session_with_refresh(self) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Ensures auth, loads /api/session, and handles proactive/401 Telethon refresh."""
         if not await self.ensure_valid_auth():
-            return {"success": False, "error": "No valid authentication"}
+            return None, "No valid authentication"
 
         try:
             session_resp = await self.api.get_session()
             set_cooldown(self._acct_key, "auth_paused", 0, cooldown_file=self.cooldown_file)
+            return session_resp, None
         except MyAgeAPIError as e:
             if e.status_code == 401 and self.telethon.is_configured:
                 log.warning(f"[{self.name}] Session expired (401). Auto-refreshing initData via Telethon...")
@@ -543,16 +620,16 @@ class AccountWorker:
                     try:
                         session_resp = await self.api.get_session()
                         set_cooldown(self._acct_key, "auth_paused", 0, cooldown_file=self.cooldown_file)
+                        return session_resp, None
                     except MyAgeAPIError as retry_err:
                         log.error(f"[{self.name}] Session check failed after refresh: {retry_err}")
                         await self._notify_auth_issue(f"Session check failed after Telethon refresh: {retry_err}")
-                        return {"success": False, "error": str(retry_err)}
-                else:
-                    msg = "Session expired (~24h TTL) and Telethon auto-refresh failed. Re-link via 'python main.py --login'."
-                    log.error(f"[{self.name}] {msg}")
-                    await self._notify_auth_issue(msg)
-                    return {"success": False, "error": "Session expired"}
-            elif e.status_code == 401:
+                        return None, str(retry_err)
+                msg = "Session expired (~24h TTL) and Telethon auto-refresh failed. Re-link via 'python main.py --login'."
+                log.error(f"[{self.name}] {msg}")
+                await self._notify_auth_issue(msg)
+                return None, "Session expired"
+            if e.status_code == 401:
                 msg = "Session expired (~24h TTL). Link QR via 'python main.py --login' or paste fresh initData."
                 log.error(f"[{self.name}] {msg}")
                 set_cooldown(
@@ -563,10 +640,96 @@ class AccountWorker:
                     cooldown_file=self.cooldown_file,
                 )
                 await self._notify_auth_issue(msg)
-                return {"success": False, "error": str(e)}
-            else:
-                log.error(f"[{self.name}] Error loading session: {e}")
-                return {"success": False, "error": str(e)}
+                return None, str(e)
+            log.error(f"[{self.name}] Error loading session: {e}")
+            return None, str(e)
+
+    async def connect_wallet_if_needed(self, session_resp: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """
+        Generates and binds a unique TON WalletV4R2 via ton_proof only when this account
+        does not already have a connected wallet recorded in config.json or on myageapp.xyz.
+        """
+        if session_resp is None and self._has_connected_wallet_cached(self.config):
+            cached_addr = (self.config.get("wallet") or {}).get("address")
+            return {"status": "already_connected", "address": cached_addr}
+
+        if session_resp is None:
+            session_resp, err = await self._load_session_with_refresh()
+            if session_resp is None:
+                return {"status": "error", "error": err or "Auth failed"}
+
+        existing_wallet = (session_resp.get("user") or {}).get("wallet")
+        if existing_wallet:
+            if not self._has_connected_wallet_cached(self.config) or not (self.config.get("wallet") or {}).get("connected"):
+                self._persist_wallet_info(existing_wallet)
+            log.debug(f"[{self.name}] TON Wallet already connected on server: {short_wallet_address(existing_wallet)}")
+            return {"status": "already_connected", "address": existing_wallet}
+
+        if not has_ton_wallet_support():
+            msg = "pytoniq is not installed; skipping automatic TON wallet connection."
+            log.warning(f"[{self.name}] {msg}")
+            return {"status": "error", "error": msg}
+
+        try:
+            wallet_entry = get_or_create_account_wallet(
+                self._acct_key,
+                existing_cfg_wallet=self.config.get("wallet"),
+                excluded_addresses=self._collect_other_wallet_addresses(),
+                vault_path=self.wallet_file,
+            )
+            await asyncio.sleep(random.uniform(1.8, 4.0))
+            challenge = await self.api.get_wallet_payload()
+            payload = (challenge or {}).get("payload")
+            if not payload:
+                log.warning(f"[{self.name}] /api/wallet did not return a tonProof payload.")
+                return {"status": "error", "error": "Missing tonProof payload"}
+
+            proof_body = build_ton_proof(wallet_entry["mnemonic"], payload)
+            conn_res = await self.api.connect_wallet(
+                proof_body["address"],
+                proof_body["stateInit"],
+                proof_body["proof"],
+            )
+            bound_addr = conn_res.get("address") or wallet_entry["friendly_address"]
+            self._persist_wallet_info(
+                bound_addr,
+                raw_addr=wallet_entry["raw_address"],
+                version=wallet_entry["version"],
+            )
+            log.info(
+                f"[{self.name}] 💎 Connected new TON wallet -> "
+                f"{short_wallet_address(bound_addr)} ({bound_addr})"
+            )
+            if self.notifier and self.notifier.enabled:
+                await self.notifier.send_message(
+                    f"💎 <b>TON Wallet Connected — {self.name}</b>\n"
+                    f"Address: <code>{bound_addr}</code>\n"
+                    f"<i>Seed backed up locally in sessions/wallets.json</i>"
+                )
+            return {"status": "connected", "address": bound_addr}
+        except MyAgeAPIError as e:
+            log.warning(f"[{self.name}] TON wallet connect note: {e}")
+            return {"status": "error", "error": str(e)}
+        except Exception as e:
+            log.warning(f"[{self.name}] TON wallet setup error: {e}")
+            return {"status": "error", "error": str(e)}
+
+    async def _run_wallet_connect(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
+        res = await self.connect_wallet_if_needed(session_resp=session_resp)
+        if res.get("address"):
+            stats["wallet"] = res["address"]
+        if res.get("status") == "connected":
+            stats["wallet_connected"] = True
+
+    async def run_cycle(self) -> Dict[str, Any]:
+        """
+        Executes a complete routine cycle for this account with randomized task ordering.
+        """
+        log.debug(f"[{self.name}] Starting routine cycle...")
+
+        session_resp, err = await self._load_session_with_refresh()
+        if session_resp is None:
+            return {"success": False, "error": err or "Session error"}
 
         user = session_resp.get("user", {})
         initial_points = user.get("points", 0)
@@ -574,7 +737,7 @@ class AccountWorker:
         user_id = user.get("id", "Unknown")
         user_name = user.get("name", "Unknown")
 
-        log.info(f"[{self.name}] Logged in as: {user_name} (ID: {user_id}) | Balance: {initial_points:,} AGE | {gram_balance} GRAM")
+        log.debug(f"[{self.name}] Logged in as: {user_name} (ID: {user_id}) | Balance: {initial_points:,} AGE | {gram_balance} GRAM")
 
         daily_state = session_resp.get("daily", {})
         hunt_state = session_resp.get("hunt", {})
@@ -592,6 +755,8 @@ class AccountWorker:
             "tasks_done": 0,
             "codes_redeemed": 0,
             "achievements_claimed": 0,
+            "wallet": user.get("wallet") or (self.config.get("wallet") or {}).get("address"),
+            "wallet_connected": False,
         }
 
         # 1. Welcome Bonus Check (one-time onboarding)
@@ -624,6 +789,9 @@ class AccountWorker:
             routine_steps.append(self._run_votes)
         if self.auto_tag or self.auto_bio or self.auto_story:
             routine_steps.append(self._run_profile_bonuses)
+        # Strict skip: once config records a connected wallet, never re-check or schedule wallet step.
+        if self.auto_wallet and not self._has_connected_wallet_cached(self.config):
+            routine_steps.append(self._run_wallet_connect)
 
         random.shuffle(routine_steps)
         for step in routine_steps:
@@ -676,7 +844,7 @@ class AccountWorker:
                 log.warning(f"[{self.name}] Time Tower error: {e}")
 
         # Final state refresh only when an action changed state (avoids redundant /session calls)
-        had_activity = self.auto_tower or any(
+        had_activity = self.auto_tower or stats.get("wallet_connected") or any(
             stats[k] > 0
             for k in (
                 "daily_reward",
@@ -698,7 +866,23 @@ class AccountWorker:
                 current_points = initial_points
 
         diff = current_points - initial_points
-        log.info(f"[{self.name}] Cycle finished! Final points: {current_points:,} AGE (Gained: +{diff:,} AGE)")
+        summary_parts = []
+        if stats["daily_reward"] > 0:
+            summary_parts.append(f"daily:+{stats['daily_reward']:,}")
+        if stats["vault_claimed"] > 0:
+            summary_parts.append(f"vault:+{stats['vault_claimed']:,}")
+        if stats["spins_count"] > 0:
+            summary_parts.append(f"spins:{stats['spins_count']}")
+        if stats["boss_hits"] > 0:
+            summary_parts.append(f"boss:{stats['boss_hits']}")
+        if stats["tasks_done"] > 0:
+            summary_parts.append(f"tasks:{stats['tasks_done']}")
+        if stats["codes_redeemed"] > 0:
+            summary_parts.append(f"codes:{stats['codes_redeemed']}")
+        if stats.get("wallet_connected") and stats.get("wallet"):
+            summary_parts.append(f"wallet:{short_wallet_address(stats['wallet'])}")
+        tail = (" · " + " | ".join(summary_parts)) if summary_parts else ""
+        log.info(f"[{self.name}] ✓ {current_points:,} AGE (+{diff:,}){tail}")
 
         # Send Telegram Summary if notifier is configured
         if self.notifier and self.notifier.enabled:

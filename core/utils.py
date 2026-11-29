@@ -344,6 +344,7 @@ def default_account_settings() -> Dict[str, Any]:
         "auto_tag": True,
         "auto_bio": True,
         "auto_join_channels": False,
+        "auto_wallet": True,
         "boss_min_charges": 10,
         "auto_tower": False,
         "tower_stake": 1000,

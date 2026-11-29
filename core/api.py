@@ -25,6 +25,26 @@ class MyAgeAPI:
         """
         return await self.client.request("POST", "welcome", body={})
 
+    async def get_wallet_payload(self) -> Dict[str, Any]:
+        """
+        GET /api/wallet
+        Fetches a fresh TonConnect ton_proof challenge payload.
+        """
+        return await self.client.request("GET", "wallet")
+
+    async def connect_wallet(
+        self, address: str, state_init: str, proof: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        POST /api/wallet
+        Verifies TonConnect ton_proof and binds the TON wallet address to this account.
+        """
+        return await self.client.request(
+            "POST",
+            "wallet",
+            body={"address": address, "stateInit": state_init, "proof": proof},
+        )
+
     # ───────────── 2. Daily Streak & Check-in ─────────────
 
     async def claim_daily(self) -> Dict[str, Any]:
