@@ -67,7 +67,7 @@ class TelegramHub:
         self._dashboard_lock = asyncio.Lock()
 
         self.dashboard_message_id: Optional[int] = None
-        self.active_view: str = "main"  # main | settings | logs | proxy | confirm_delete
+        self.active_view: str = "main"  # main | overview | settings | logs | proxy | confirm_delete
         self.selected_account_idx: int = 0
         self.user_state: Optional[str] = None
         self.temp_prompt_id: Optional[int] = None
@@ -104,7 +104,7 @@ class TelegramHub:
                     data = json.load(f)
                     self.dashboard_message_id = data.get("dashboard_message_id")
                     self.active_view = data.get("active_view", "main")
-                    if self.active_view not in ("main", "settings", "logs", "proxy"):
+                    if self.active_view not in ("main", "overview", "settings", "logs", "proxy"):
                         self.active_view = "main"
                     self.selected_account_idx = data.get("selected_account_idx", 0)
                     self.daemon_paused = data.get("daemon_paused", False)
@@ -363,10 +363,8 @@ class TelegramHub:
         note = f"<i>(Showing {start + 1}–{end + 1} of {len(overview_rows)} · Prev/Next to scroll)</i>"
         return [heading, *overview_rows[start : end + 1], note, ""]
 
-    def render_main_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
-        accounts = config.get("accounts", [])
+    def _render_hub_header(self, accounts: List[Dict[str, Any]]) -> List[str]:
         total_accs = len(accounts)
-
         if self.daemon_paused:
             status_icon = "⏸️ Paused"
         elif self.is_running_cycle and self.cycle_progress:
@@ -395,42 +393,39 @@ class TelegramHub:
             diff_str = f" (+{tot_diff:,})" if tot_diff > 0 else (f" ({tot_diff:,})" if tot_diff < 0 else "")
             totals_txt = f" · 💰 {tot_age:,} AGE{diff_str}"
 
-        header_lines = [
+        return [
             "⚡ <b>MY AGE AUTOMATION HUB</b>",
             f"{status_icon} · {total_accs} Account{'s' if total_accs != 1 else ''}{totals_txt}\n",
         ]
 
-        overview_rows: List[str] = []
-        detail_lines: List[str] = []
-        idx = 0
+    def _render_hub_footer(self, accounts: List[Dict[str, Any]]) -> List[str]:
+        if not accounts:
+            countdown_str = "Waiting for account"
+        elif self.next_run_timestamp and not self.daemon_paused:
+            diff = max(0, int(self.next_run_timestamp - time.time()))
+            hours, remainder = divmod(diff, 3600)
+            minutes, _ = divmod(remainder, 60)
+            countdown_str = f"{hours:02d}h {minutes:02d}m"
+        else:
+            countdown_str = "Paused" if self.daemon_paused else "Standby"
+
+        now_str = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+        return [
+            f"⏱ <b>Next auto run:</b> <code>{countdown_str}</code>",
+            f"🔄 <b>Last synced:</b> <code>{now_str}</code>",
+        ]
+
+    def render_main_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
+        accounts = config.get("accounts", [])
+        total_accs = len(accounts)
+
+        lines = self._render_hub_header(accounts)
 
         if not accounts:
-            detail_lines.append("⚠️ <i>No accounts configured yet.</i>\n")
-            detail_lines.append("Tap <b>➕ Add / Update Account</b> below and paste your <code>initData</code> string (or WebApp URL).\n")
+            lines.append("⚠️ <i>No accounts configured yet.</i>\n")
+            lines.append("Tap <b>➕ Add / Update Account</b> below and paste your <code>initData</code> string (or WebApp URL).\n")
         else:
             idx, acc = self._get_selected_account(config)
-            if total_accs > 1:
-                for i, acc_i in enumerate(accounts):
-                    name_i = acc_i.get("name", f"Account #{i + 1}")
-                    short_i = html.escape(self._short_label(name_i, 18))
-                    marker = "▶" if i == idx else "•"
-                    s_i = self.account_summaries.get(name_i, {})
-                    if not acc_i.get("enabled", True):
-                        overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — <i>Disabled</i>")
-                    elif isinstance(s_i.get("final_points"), int):
-                        pts_i = s_i["final_points"]
-                        d_i = int(s_i.get("points_diff") or 0)
-                        d_txt = f" (+{d_i:,})" if d_i > 0 else (f" ({d_i:,})" if d_i < 0 else "")
-                        v_short = self._format_vault_status(s_i, short=True)
-                        err_flag = " · ⚠️" if s_i.get("last_error") else ""
-                        overview_rows.append(
-                            f"{marker} <b>{i + 1}. {short_i}</b> — <code>{pts_i:,}</code>{d_txt} · {v_short}{err_flag}"
-                        )
-                    elif s_i.get("last_error"):
-                        overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — ⚠️ <i>Auth/Cycle error</i>")
-                    else:
-                        overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — <i>Waiting for run…</i>")
-
             acc_name = acc.get("name", f"Account #{idx + 1}")
             safe_name = html.escape(acc_name)
             summary = self.account_summaries.get(acc_name, {})
@@ -481,45 +476,32 @@ class TelegramHub:
             wallet_str = short_wallet_address(wallet_raw)
 
             disabled_tag = " <i>(Disabled)</i>" if not acc.get("enabled", True) else ""
-            detail_lines.append(f"👤 <b>{safe_name}</b>" + (f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else "") + disabled_tag)
-            detail_lines.append(f"├ 💰 <b>Balance:</b> <code>{points_str}</code>")
-            detail_lines.append(f"├ 🔐 <b>Session:</b> {auth_str}")
-            detail_lines.append(f"├ 💎 <b>TON Wallet:</b> <code>{html.escape(wallet_str)}</code>")
-            detail_lines.append(f"├ 📅 <b>Daily Streak:</b> {streak_str}")
-            detail_lines.append(f"├ 🏦 <b>Vault Drip:</b> {vault_str}")
-            detail_lines.append(f"├ ⏳ <b>Hourglass Codes:</b> {codes_str}")
-            detail_lines.append(f"├ 🎰 <b>Spins:</b> {spins_str}")
-            detail_lines.append(f"├ ⚔️ <b>Boss Status:</b> {boss_str}")
+            lines.append(f"👤 <b>{safe_name}</b>" + (f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else "") + disabled_tag)
+            lines.append(f"├ 💰 <b>Balance:</b> <code>{points_str}</code>")
+            lines.append(f"├ 🔐 <b>Session:</b> {auth_str}")
+            lines.append(f"├ 💎 <b>TON Wallet:</b> <code>{html.escape(wallet_str)}</code>")
+            lines.append(f"├ 📅 <b>Daily Streak:</b> {streak_str}")
+            lines.append(f"├ 🏦 <b>Vault Drip:</b> {vault_str}")
+            lines.append(f"├ ⏳ <b>Hourglass Codes:</b> {codes_str}")
+            lines.append(f"├ 🎰 <b>Spins:</b> {spins_str}")
+            lines.append(f"├ ⚔️ <b>Boss Status:</b> {boss_str}")
             if summary.get("last_error"):
-                detail_lines.append(f"├ ⚠️ <b>Last Error:</b> <code>{html.escape(summary['last_error'])}</code>")
-            detail_lines.append(f"└ 🌐 <b>Network:</b> {proxy_str}\n")
+                lines.append(f"├ ⚠️ <b>Last Error:</b> <code>{html.escape(summary['last_error'])}</code>")
+            lines.append(f"└ 🌐 <b>Network:</b> {proxy_str}\n")
 
-        if not accounts:
-            countdown_str = "Waiting for account"
-        elif self.next_run_timestamp and not self.daemon_paused:
-            diff = max(0, int(self.next_run_timestamp - time.time()))
-            hours, remainder = divmod(diff, 3600)
-            minutes, _ = divmod(remainder, 60)
-            countdown_str = f"{hours:02d}h {minutes:02d}m"
-        else:
-            countdown_str = "Paused" if self.daemon_paused else "Standby"
-
-        now_str = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-        footer_lines = [
-            f"⏱ <b>Next auto run:</b> <code>{countdown_str}</code>",
-            f"🔄 <b>Last synced:</b> <code>{now_str}</code>",
-        ]
-
-        fixed_chars = sum(len(x) + 1 for x in (*header_lines, *detail_lines, *footer_lines))
-        overview_section = self._build_overview_section(overview_rows, idx, fixed_chars)
-        lines = [*header_lines, *overview_section, *detail_lines, *footer_lines]
+        lines.extend(self._render_hub_footer(accounts))
 
         keyboard: List[List[Dict[str, str]]] = []
         if accounts:
-            if self.is_running_cycle:
-                keyboard.append([{"text": "⏳ Cycle In Progress...", "callback_data": "noop"}])
-            else:
-                keyboard.append([{"text": "🔄 Run Now", "callback_data": "run_now"}])
+            top_btn = (
+                {"text": "⏳ Cycle In Progress...", "callback_data": "noop"}
+                if self.is_running_cycle
+                else {"text": "🔄 Run Now", "callback_data": "run_now"}
+            )
+            row1 = [top_btn]
+            if total_accs > 1:
+                row1.append({"text": f"📋 All Accounts ({total_accs})", "callback_data": "view_overview"})
+            keyboard.append(row1)
 
             row2 = []
             if total_accs > 1:
@@ -538,6 +520,56 @@ class TelegramHub:
             {"text": pause_text, "callback_data": "toggle_pause"},
             {"text": "🔄 Refresh", "callback_data": "refresh_dashboard"},
         ])
+
+        return "\n".join(lines), keyboard
+
+    def render_overview_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
+        accounts = config.get("accounts", [])
+        if not accounts:
+            return self.render_main_view(config)
+
+        idx, _ = self._get_selected_account(config)
+        header_lines = self._render_hub_header(accounts)
+        footer_lines = self._render_hub_footer(accounts)
+
+        overview_rows: List[str] = []
+        for i, acc_i in enumerate(accounts):
+            name_i = acc_i.get("name", f"Account #{i + 1}")
+            short_i = html.escape(self._short_label(name_i, 18))
+            marker = "▶" if i == idx else "•"
+            s_i = self.account_summaries.get(name_i, {})
+            if not acc_i.get("enabled", True):
+                overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — <i>Disabled</i>")
+            elif isinstance(s_i.get("final_points"), int):
+                pts_i = s_i["final_points"]
+                d_i = int(s_i.get("points_diff") or 0)
+                d_txt = f" (+{d_i:,})" if d_i > 0 else (f" ({d_i:,})" if d_i < 0 else "")
+                v_short = self._format_vault_status(s_i, short=True)
+                err_flag = " · ⚠️" if s_i.get("last_error") else ""
+                overview_rows.append(
+                    f"{marker} <b>{i + 1}. {short_i}</b> — <code>{pts_i:,}</code>{d_txt} · {v_short}{err_flag}"
+                )
+            elif s_i.get("last_error"):
+                overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — ⚠️ <i>Auth/Cycle error</i>")
+            else:
+                overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — <i>Waiting for run…</i>")
+
+        fixed_chars = sum(len(x) + 1 for x in (*header_lines, *footer_lines))
+        overview_section = self._build_overview_section(overview_rows, idx, fixed_chars)
+        lines = [*header_lines, *overview_section, *footer_lines]
+
+        keyboard: List[List[Dict[str, str]]] = [
+            [
+                {"text": "◀ Prev", "callback_data": "acc_prev"},
+                {"text": "Next ▶", "callback_data": "acc_next"},
+            ],
+            [
+                {"text": "◀ Account Details", "callback_data": "view_main"},
+                {"text": "🔄 Refresh", "callback_data": "refresh_dashboard"},
+            ],
+        ]
+        if len(accounts) <= 1:
+            keyboard.pop(0)
 
         return "\n".join(lines), keyboard
 
@@ -696,7 +728,9 @@ class TelegramHub:
         async with self._dashboard_lock:
             cfg = self.load_config()
 
-            if self.active_view == "settings":
+            if self.active_view == "overview":
+                text, keyboard = self.render_overview_view(cfg)
+            elif self.active_view == "settings":
                 text, keyboard = self.render_settings_view(cfg)
             elif self.active_view == "logs":
                 text, keyboard = self.render_logs_view()
@@ -799,9 +833,10 @@ class TelegramHub:
             if self.bot_orchestrator:
                 asyncio.create_task(self._trigger_run())
 
-        elif data in ("view_main", "view_settings", "view_logs", "view_proxy", "view_confirm_delete"):
+        elif data in ("view_main", "view_overview", "view_settings", "view_logs", "view_proxy", "view_confirm_delete"):
             view_map = {
                 "view_main": "main",
+                "view_overview": "overview",
                 "view_settings": "settings",
                 "view_logs": "logs",
                 "view_proxy": "proxy",

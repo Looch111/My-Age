@@ -10,6 +10,7 @@
     "step_delay_max_seconds": 12.0,
     "shared_proxy_gap_min_seconds": 1.5,
     "shared_proxy_gap_max_seconds": 3.5,
+    "startup_prompt_timeout_seconds": 10,
     "quiet_hours_enabled": true,
     "quiet_hours_start": "00:00",
     "quiet_hours_end": "06:00",
