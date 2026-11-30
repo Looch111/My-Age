@@ -94,29 +94,44 @@ class MyAgeClient:
     # Platform-specific User-Agent pools so x-tg-platform always matches HTTP User-Agent.
     DESKTOP_AGENTS = [
         # Windows Chrome
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.182 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.91 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         # macOS Chrome
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_5_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.6613.84 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
         # Linux Chrome & Firefox
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
         "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/116.0",
         # Windows Firefox & Edge
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 Edg/128.0.0.0",
     ]
     ANDROID_AGENTS = [
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36",
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.6613.84 Mobile Safari/537.36",
         "Mozilla/5.0 (Linux; Android 13; Samsung Galaxy S23) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.6533.103 Mobile Safari/537.36",
+        "Mozilla/5.0 (Linux; Android 14; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.107 Mobile Safari/537.36",
         "Mozilla/5.0 (Linux; Android 12; Redmi Note 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
         "Mozilla/5.0 (Linux; Android 14; OnePlus 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.6613.88 Mobile Safari/537.36",
     ]
     IOS_AGENTS = [
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
         "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
     ]
     AGENT_POOL = DESKTOP_AGENTS
@@ -148,17 +163,94 @@ class MyAgeClient:
         return not is_mobile_ua
 
     @classmethod
-    def _deterministic_agent(cls, seed: str, platform: str = "tdesktop") -> str:
+    def _deterministic_agent(
+        cls,
+        seed: str,
+        platform: str = "tdesktop",
+        exclude_agents: Optional[set[str]] = None,
+    ) -> str:
         """
         Picks a user-agent that matches x-tg-platform and stays stable for the lifetime
-        of an account. Prefers the invariant numeric Telegram user ID when present in
-        init_data so the fingerprint never changes on 24h refreshes.
+        of an account, probing past any already-claimed UAs in exclude_agents.
         """
         pool = cls._pool_for_platform(platform)
         uid = extract_tg_user_id(seed)
         stable_key = f"tg_uid:{uid}" if uid is not None else seed
         h = int(hashlib.sha256(stable_key.encode("utf-8", errors="replace")).hexdigest(), 16)
-        return pool[h % len(pool)]
+        start_idx = h % len(pool)
+        excluded = exclude_agents or set()
+        for offset in range(len(pool)):
+            candidate = pool[(start_idx + offset) % len(pool)]
+            if candidate not in excluded:
+                return candidate
+        return pool[start_idx]
+
+    @classmethod
+    def pick_unique_agent(
+        cls,
+        config: Dict[str, Any],
+        seed: str,
+        platform: str = "tdesktop",
+        exclude_account_idx: Optional[int] = None,
+    ) -> str:
+        """Picks a deterministic compatible UA avoiding ones used by other accounts."""
+        used = {
+            acc.get("user_agent")
+            for idx, acc in enumerate(config.get("accounts") or [])
+            if (exclude_account_idx is None or idx != exclude_account_idx)
+            and isinstance(acc, dict)
+            and acc.get("user_agent")
+        }
+        return cls._deterministic_agent(seed, platform=platform, exclude_agents=used)
+
+    @classmethod
+    def rebalance_user_agents(cls, config: Dict[str, Any]) -> list[str]:
+        """
+        Non-destructively assigns unique, platform-compatible User-Agents to any account
+        with a missing, incompatible, or duplicate User-Agent. Preserves the first account
+        holding any existing valid UA. Returns list of updated account names.
+        """
+        accounts = config.get("accounts") or []
+        if not accounts:
+            return []
+
+        ordered_indices = [
+            i for i, a in enumerate(accounts) if isinstance(a, dict) and a.get("enabled", True)
+        ] + [
+            i for i, a in enumerate(accounts) if isinstance(a, dict) and not a.get("enabled", True)
+        ]
+
+        claimed_uas: set[str] = set()
+        needs_repair: list[int] = []
+        for idx in ordered_indices:
+            acc = accounts[idx]
+            platform = acc.get("platform", "tdesktop")
+            ua = acc.get("user_agent")
+            if ua and cls._is_ua_compatible(ua, platform) and ua not in claimed_uas:
+                claimed_uas.add(ua)
+            else:
+                needs_repair.append(idx)
+
+        updated_names: list[str] = []
+        for idx in needs_repair:
+            acc = accounts[idx]
+            platform = acc.get("platform", "tdesktop")
+            old_ua = acc.get("user_agent")
+            tg_cfg = acc.get("telethon") or {}
+            seed = (
+                acc.get("init_data")
+                or str(tg_cfg.get("tg_id") or "")
+                or tg_cfg.get("phone")
+                or acc.get("name")
+                or f"acc:{idx}"
+            )
+            new_ua = cls._deterministic_agent(seed, platform=platform, exclude_agents=claimed_uas)
+            claimed_uas.add(new_ua)
+            if new_ua != old_ua:
+                acc["user_agent"] = new_ua
+                updated_names.append(acc.get("name", f"Account #{idx + 1}"))
+
+        return updated_names
 
     @classmethod
     def _impersonate_for_ua(cls, user_agent: str, platform: str = "tdesktop") -> str:

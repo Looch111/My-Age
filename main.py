@@ -167,7 +167,8 @@ def load_config() -> Dict[str, Any]:
             raise ValueError("Top-level config must be a JSON object")
         defaults_changed = merge_config_defaults(cfg)
         reassigned = rebalance_account_proxies(cfg, pool_path=PROXY_POOL_FILE)
-        if defaults_changed or reassigned:
+        ua_rebalanced = MyAgeClient.rebalance_user_agents(cfg)
+        if defaults_changed or reassigned or ua_rebalanced:
             atomic_write_json(CONFIG_FILE, cfg)
             if defaults_changed:
                 log.info(f"Updated '{CONFIG_FILE}' with new default settings (existing values preserved).")
@@ -177,6 +178,11 @@ def load_config() -> Dict[str, Any]:
                 )
                 log.info(
                     f"🌐 Auto-rebalanced {len(reassigned)} proxy assignment(s) from {PROXY_POOL_FILE}: {moves}"
+                )
+            if ua_rebalanced:
+                log.info(
+                    f"🕵️ Assigned unique User-Agent fingerprint(s) for {len(ua_rebalanced)} account(s): "
+                    f"{', '.join(ua_rebalanced)}"
                 )
         return cfg
     except Exception as e:
@@ -708,12 +714,19 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
             else platform
         )
         existing_ua = accounts[matched_slot].get("user_agent") if matched_slot is not None else None
-        if existing_ua and MyAgeClient._is_ua_compatible(existing_ua, target_platform):
+        other_uas = {
+            a.get("user_agent")
+            for idx_u, a in enumerate(accounts)
+            if idx_u != matched_slot and a.get("user_agent")
+        }
+        if existing_ua and MyAgeClient._is_ua_compatible(existing_ua, target_platform) and existing_ua not in other_uas:
             pinned_ua = existing_ua
         else:
-            pinned_ua = MyAgeClient._deterministic_agent(
+            pinned_ua = MyAgeClient.pick_unique_agent(
+                cfg,
                 res.get("init_data") or str(res.get("tg_id") or expected_phone),
                 platform=target_platform,
+                exclude_account_idx=matched_slot,
             )
 
         saved_idx = upsert_account_record(

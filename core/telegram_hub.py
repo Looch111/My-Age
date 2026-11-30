@@ -812,7 +812,12 @@ class TelegramHub:
         cfg = self.load_config()
         from core.client import MyAgeClient
         resolved_platform = (platform or "tdesktop").strip() or "tdesktop"
-        pinned_agent = MyAgeClient._deterministic_agent(init_data or name, platform=resolved_platform)
+        pinned_agent = MyAgeClient.pick_unique_agent(
+            cfg,
+            init_data or name,
+            platform=resolved_platform,
+            exclude_account_idx=link_idx,
+        )
         saved_idx = upsert_account_record(
             cfg,
             name=name,
@@ -822,11 +827,22 @@ class TelegramHub:
             user_agent=pinned_agent,
             platform=platform,
         )
-        # Ensure existing matched accounts don't keep a mismatched mobile/desktop UA
+        # Ensure matched accounts keep a compatible, unique User-Agent
         acc = cfg["accounts"][saved_idx]
         acc_platform = acc.get("platform", "tdesktop")
-        if not MyAgeClient._is_ua_compatible(acc.get("user_agent", ""), acc_platform):
-            acc["user_agent"] = MyAgeClient._deterministic_agent(init_data or name, platform=acc_platform)
+        other_uas = {
+            a.get("user_agent")
+            for idx_u, a in enumerate(cfg["accounts"])
+            if idx_u != saved_idx and a.get("user_agent")
+        }
+        cur_ua = acc.get("user_agent", "")
+        if not MyAgeClient._is_ua_compatible(cur_ua, acc_platform) or cur_ua in other_uas:
+            acc["user_agent"] = MyAgeClient.pick_unique_agent(
+                cfg,
+                init_data or name,
+                platform=acc_platform,
+                exclude_account_idx=saved_idx,
+            )
         self.save_config(cfg)
         return saved_idx
 
