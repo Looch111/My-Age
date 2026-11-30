@@ -5,21 +5,24 @@ import json
 import os
 import random
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from core.client import MyAgeClient, MyAgeAPIError, ProxyPacer
 from core.api import MyAgeAPI
-from core.auth import TelethonAuth, resolve_telethon_app_creds
+from core.auth import TelethonAuth, resolve_telethon_app_creds, test_proxy_connectivity
 from core.notifier import TelegramNotifier
 from core.logger import log
 from core.utils import (
     atomic_write_json,
+    extract_proxy_host_and_subnet,
     extract_tg_user_id,
     format_duration_short,
     get_cooldown_entry,
     init_data_age_seconds,
     inspect_vault_state,
     is_in_cooldown,
+    mark_proxy_bad,
     normalize_proxy_url,
+    pick_unused_proxy,
     set_cooldown,
 )
 from core.wallet import (
@@ -44,14 +47,17 @@ class AccountWorker:
         cooldown_file: str = "sessions/cooldowns.json",
         wallet_file: str = "sessions/wallets.json",
         proxy_pacer: Optional[ProxyPacer] = None,
+        proxy_pool_file: str = "proxies.txt",
     ):
         self.config = account_config
         self.full_config = full_config
         self.config_file = config_file
         self.cooldown_file = cooldown_file
         self.wallet_file = wallet_file
+        self.proxy_pool_file = proxy_pool_file
         self.name = account_config.get("name", "Account")
         self.notifier = notifier
+        self._last_telethon_status: Optional[str] = None
 
         # Init settings
         self.settings = account_config.get("settings", {})
@@ -238,21 +244,71 @@ class AccountWorker:
                     used.add(str(w_entry[k]).strip().lower())
         return used
 
+    def _session_fingerprint(self) -> str:
+        raw = self.telethon.session_str or ""
+        return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16] if raw else "empty"
+
+    def _auth_state_fp(self) -> str:
+        return f"{self._init_fingerprint()}:{self._session_fingerprint()}"
+
+    def _is_telethon_revoked(self) -> bool:
+        if not self.telethon.session_str:
+            return False
+        entry = get_cooldown_entry(self._acct_key, "telethon_revoked", cooldown_file=self.cooldown_file)
+        if not isinstance(entry, dict) or entry.get("fp") != self._session_fingerprint():
+            return False
+        return is_in_cooldown(self._acct_key, "telethon_revoked", cooldown_file=self.cooldown_file)
+
     async def _refresh_init_data_via_telethon(self) -> bool:
         """Requests fresh initData from @MyAgeApp WebView via saved Telethon StringSession."""
         if not self.telethon.is_configured:
+            self._last_telethon_status = "not_configured"
             return False
-        fresh_data = await self.telethon.get_fresh_init_data()
+        if self._is_telethon_revoked():
+            self._last_telethon_status = "revoked"
+            return False
+
+        fresh_data, status = await self.telethon.get_fresh_init_data_detailed()
+        self._last_telethon_status = status
+        if status == "revoked":
+            set_cooldown(
+                self._acct_key,
+                "telethon_revoked",
+                7 * 24 * 3600,
+                meta={"fp": self._session_fingerprint()},
+                cooldown_file=self.cooldown_file,
+            )
+            return False
         if not fresh_data:
             return False
+
+        set_cooldown(self._acct_key, "telethon_revoked", 0, cooldown_file=self.cooldown_file)
         self.client.update_init_data(fresh_data)
         self._persist_refreshed_init_data(fresh_data)
         return True
 
-    async def _notify_auth_issue(self, reason: str) -> None:
-        if self.notifier and self.notifier.enabled:
-            await self.notifier.send_message(
-                f"⚠️ <b>Auth Alert — {html.escape(str(self.name))}</b>\n{html.escape(str(reason))}"
+    async def _notify_auth_issue(self, reason: str, alert_kind: str = "auth") -> None:
+        if not (self.notifier and self.notifier.enabled):
+            return
+        alert_fp = f"{self._auth_state_fp()}:{alert_kind}"
+        entry = get_cooldown_entry(self._acct_key, "auth_alert", cooldown_file=self.cooldown_file)
+        if (
+            isinstance(entry, dict)
+            and entry.get("fp") == alert_fp
+            and is_in_cooldown(self._acct_key, "auth_alert", cooldown_file=self.cooldown_file)
+        ):
+            return
+
+        sent = await self.notifier.send_message(
+            f"⚠️ <b>Auth Alert — {html.escape(str(self.name))}</b>\n{html.escape(str(reason))}"
+        )
+        if sent:
+            set_cooldown(
+                self._acct_key,
+                "auth_alert",
+                12 * 3600,
+                meta={"fp": alert_fp},
+                cooldown_file=self.cooldown_file,
             )
 
     def _init_fingerprint(self) -> str:
@@ -263,43 +319,79 @@ class AccountWorker:
         entry = get_cooldown_entry(self._acct_key, "auth_paused", cooldown_file=self.cooldown_file)
         if not isinstance(entry, dict):
             return False
-        if entry.get("fp") != self._init_fingerprint():
+        if entry.get("fp") != self._auth_state_fp():
             return False
         return is_in_cooldown(self._acct_key, "auth_paused", cooldown_file=self.cooldown_file)
+
+    def _clear_auth_failures(self) -> None:
+        set_cooldown(self._acct_key, "auth_paused", 0, cooldown_file=self.cooldown_file)
+        set_cooldown(self._acct_key, "auth_alert", 0, cooldown_file=self.cooldown_file)
+
+    def _pause_and_build_auth_message(self) -> Tuple[str, str]:
+        status = self._last_telethon_status
+        if status == "missing_proxy_dep":
+            msg = (
+                "Telethon proxy requires 'python-socks'. Run: pip install -r requirements.txt "
+                "(or paste fresh initData in Telegram Hub)."
+            )
+            return msg, "missing_proxy_dep"
+        if status == "revoked" or self._is_telethon_revoked():
+            msg = (
+                "Telegram QR session was revoked and initData expired. Re-link via "
+                "'python main.py --login' or paste fresh initData in Telegram Hub."
+            )
+            return msg, "revoked"
+        if self.telethon.is_configured:
+            msg = (
+                "Session expired (~24h TTL) and Telethon auto-refresh failed. "
+                "Re-link via 'python main.py --login' or paste initData in Telegram Hub."
+            )
+            return msg, "refresh_failed"
+        msg = "Session expired (~24h TTL). Link QR via 'python main.py --login' or paste fresh initData."
+        return msg, "manual_expired"
 
     async def ensure_valid_auth(self) -> bool:
         """Ensures init_data is present and proactively refreshes before 24h expiry."""
         intervals = (self.full_config or {}).get("intervals") or {}
         refresh_after = float(intervals.get("init_data_refresh_seconds", 72000))  # 20h default
+        can_telethon_refresh = self.telethon.is_configured and not self._is_telethon_revoked()
 
-        if self._is_auth_paused() and not self.telethon.is_configured:
-            log.debug(f"[{self.name}] Auth paused (expired manual initData); waiting for QR login or fresh initData.")
+        if self._is_auth_paused() and not can_telethon_refresh:
+            log.debug(f"[{self.name}] Auth paused until QR re-link or fresh initData.")
             return False
 
         if not self.client.init_data:
-            if await self._refresh_init_data_via_telethon():
-                set_cooldown(self._acct_key, "auth_paused", 0, cooldown_file=self.cooldown_file)
+            if can_telethon_refresh and await self._refresh_init_data_via_telethon():
+                self._clear_auth_failures()
                 return True
-            msg = "No valid initData or Telethon session. Run startup QR prompt or paste initData in Telegram Hub."
+            msg, alert_kind = self._pause_and_build_auth_message()
+            if not self.telethon.is_configured and alert_kind == "manual_expired":
+                msg = "No valid initData or Telethon session. Run startup QR prompt or paste initData in Telegram Hub."
             log.error(f"[{self.name}] {msg}")
             set_cooldown(
                 self._acct_key,
                 "auth_paused",
                 12 * 3600,
-                meta={"fp": self._init_fingerprint()},
+                meta={"fp": self._auth_state_fp()},
                 cooldown_file=self.cooldown_file,
             )
-            await self._notify_auth_issue(msg)
+            await self._notify_auth_issue(msg, alert_kind=alert_kind)
             return False
 
         age_secs = init_data_age_seconds(self.client.init_data)
-        if age_secs is not None and age_secs >= refresh_after and self.telethon.is_configured:
+        if age_secs is not None and age_secs >= refresh_after and can_telethon_refresh:
             log.debug(
                 f"[{self.name}] initData is {age_secs / 3600:.1f}h old (>= {refresh_after / 3600:.0f}h); "
                 "proactively refreshing via Telethon..."
             )
             if not await self._refresh_init_data_via_telethon():
-                log.warning(f"[{self.name}] Proactive Telethon refresh failed; will attempt current token.")
+                if self._last_telethon_status == "revoked":
+                    log.warning(
+                        f"[{self.name}] Telethon session revoked; run '--login' to restore auto-refresh "
+                        "(still attempting current initData)."
+                    )
+                else:
+                    log.warning(f"[{self.name}] Proactive Telethon refresh failed; will attempt current token.")
         return True
 
     @staticmethod
@@ -615,43 +707,123 @@ class AccountWorker:
                 except Exception:
                     pass
 
+    def _load_cfg_for_proxy_lookup(self) -> Dict[str, Any]:
+        if self.config_file and os.path.exists(self.config_file):
+            try:
+                with open(self.config_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+            except Exception:
+                pass
+        return self.full_config if isinstance(self.full_config, dict) else {"accounts": [self.config]}
+
+    async def _attempt_proxy_failover(self) -> bool:
+        """
+        Marks an unreachable proxy as temporarily bad and switches to the first
+        verified reachable spare proxy in proxies.txt.
+        """
+        cur_proxy = self.client.proxy
+        if not cur_proxy or not self.proxy_pool_file or not os.path.exists(self.proxy_pool_file):
+            return False
+
+        old_host, _ = extract_proxy_host_and_subnet(cur_proxy)
+        mark_proxy_bad(cur_proxy, ttl_seconds=7200.0, cooldown_file=self.cooldown_file)
+
+        cfg = self._load_cfg_for_proxy_lookup()
+        accs = cfg.get("accounts") or []
+        exclude_idx = next((i for i, a in enumerate(accs) if self._matches_config_account(a)), None)
+
+        tried = {cur_proxy}
+        for _ in range(3):
+            cand = pick_unused_proxy(
+                cfg,
+                pool_path=self.proxy_pool_file,
+                exclude_proxies=tried,
+                exclude_account_idx=exclude_idx,
+                cooldown_file=self.cooldown_file,
+            )
+            if not cand or cand in tried:
+                break
+            tried.add(cand)
+            ok, _ = await test_proxy_connectivity(cand, target_host="myageapp.xyz", target_port=443, timeout=6.0)
+            if not ok:
+                mark_proxy_bad(cand, ttl_seconds=7200.0, cooldown_file=self.cooldown_file)
+                continue
+
+            await self.client.update_proxy(cand)
+            self.telethon.update_proxy(cand)
+            self.config["proxy"] = cand
+
+            def _apply_proxy(acc: Dict[str, Any]) -> None:
+                acc["proxy"] = cand
+                acc.pop("proxy_locked_direct", None)
+
+            self._update_config_account(_apply_proxy, label="failover proxy")
+            new_host, _ = extract_proxy_host_and_subnet(cand)
+            log.info(
+                f"[{self.name}] 🌐 Switched unreachable proxy {old_host or 'proxy'} -> {new_host or 'spare proxy'}"
+            )
+            return True
+        return False
+
+    async def _handle_session_401(self, raw_err: str) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+        already_dead_telethon = (
+            self._last_telethon_status in ("revoked", "missing_proxy_dep")
+            or self._is_telethon_revoked()
+        )
+        if self.telethon.is_configured and not already_dead_telethon:
+            log.warning(f"[{self.name}] Session expired (401). Auto-refreshing initData via Telethon...")
+            if await self._refresh_init_data_via_telethon():
+                try:
+                    session_resp = await self.api.get_session()
+                    self._clear_auth_failures()
+                    return session_resp, None
+                except MyAgeAPIError as retry_err:
+                    log.error(f"[{self.name}] Session check failed after refresh: {retry_err}")
+                    await self._notify_auth_issue(
+                        f"Session check failed after Telethon refresh: {retry_err}",
+                        alert_kind="post_refresh_fail",
+                    )
+                    return None, str(retry_err)
+
+        msg, alert_kind = self._pause_and_build_auth_message()
+        log.error(f"[{self.name}] {msg}")
+        set_cooldown(
+            self._acct_key,
+            "auth_paused",
+            12 * 3600,
+            meta={"fp": self._auth_state_fp()},
+            cooldown_file=self.cooldown_file,
+        )
+        await self._notify_auth_issue(msg, alert_kind=alert_kind)
+        short_err = (
+            "Telethon session revoked"
+            if alert_kind == "revoked"
+            else ("Proxy dependency missing" if alert_kind == "missing_proxy_dep" else (raw_err or "Session expired"))
+        )
+        return None, short_err
+
     async def _load_session_with_refresh(self) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
-        """Ensures auth, loads /api/session, and handles proactive/401 Telethon refresh."""
+        """Ensures auth, loads /api/session, handles dead-proxy failover and 401 refresh."""
         if not await self.ensure_valid_auth():
             return None, "No valid authentication"
 
         try:
             session_resp = await self.api.get_session()
-            set_cooldown(self._acct_key, "auth_paused", 0, cooldown_file=self.cooldown_file)
+            self._clear_auth_failures()
             return session_resp, None
         except MyAgeAPIError as e:
-            if e.status_code == 401 and self.telethon.is_configured:
-                log.warning(f"[{self.name}] Session expired (401). Auto-refreshing initData via Telethon...")
-                if await self._refresh_init_data_via_telethon():
-                    try:
-                        session_resp = await self.api.get_session()
-                        set_cooldown(self._acct_key, "auth_paused", 0, cooldown_file=self.cooldown_file)
-                        return session_resp, None
-                    except MyAgeAPIError as retry_err:
-                        log.error(f"[{self.name}] Session check failed after refresh: {retry_err}")
-                        await self._notify_auth_issue(f"Session check failed after Telethon refresh: {retry_err}")
-                        return None, str(retry_err)
-                msg = "Session expired (~24h TTL) and Telethon auto-refresh failed. Re-link via 'python main.py --login'."
-                log.error(f"[{self.name}] {msg}")
-                await self._notify_auth_issue(msg)
-                return None, "Session expired"
+            if e.is_network_error and await self._attempt_proxy_failover():
+                try:
+                    session_resp = await self.api.get_session()
+                    self._clear_auth_failures()
+                    return session_resp, None
+                except MyAgeAPIError as retry_err:
+                    e = retry_err
+
             if e.status_code == 401:
-                msg = "Session expired (~24h TTL). Link QR via 'python main.py --login' or paste fresh initData."
-                log.error(f"[{self.name}] {msg}")
-                set_cooldown(
-                    self._acct_key,
-                    "auth_paused",
-                    12 * 3600,
-                    meta={"fp": self._init_fingerprint()},
-                    cooldown_file=self.cooldown_file,
-                )
-                await self._notify_auth_issue(msg)
-                return None, str(e)
+                return await self._handle_session_401(str(e))
             log.error(f"[{self.name}] Error loading session: {e}")
             return None, str(e)
 

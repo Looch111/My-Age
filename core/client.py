@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import ipaddress
 import random
 import re
 import time
@@ -14,12 +15,14 @@ from core.logger import log
 from core.utils import extract_tg_language_code, extract_tg_user_id
 
 try:
+    from curl_cffi import CurlOpt
     from curl_cffi.curl import CurlError
     from curl_cffi.requests import AsyncSession as CurlAsyncSession
     from curl_cffi.requests.exceptions import RequestException as CurlRequestException
 
     HAS_CURL_CFFI = True
 except ImportError:  # pragma: no cover
+    CurlOpt = None  # type: ignore[assignment]
     CurlError = Exception  # type: ignore[misc, assignment]
     CurlRequestException = Exception  # type: ignore[misc, assignment]
     CurlAsyncSession = None  # type: ignore[assignment]
@@ -29,10 +32,17 @@ except ImportError:  # pragma: no cover
 class MyAgeAPIError(Exception):
     """Custom exception for MyAge API errors."""
 
-    def __init__(self, message: str, status_code: Optional[int] = None, data: Optional[Dict] = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        data: Optional[Dict] = None,
+        is_network_error: bool = False,
+    ):
         super().__init__(message)
         self.status_code = status_code
         self.data = data or {}
+        self.is_network_error = is_network_error
 
 
 class ProxyPacer:
@@ -300,6 +310,16 @@ class MyAgeClient:
             return bool(self._client.is_closed)
         return False
 
+    @staticmethod
+    def _proxy_uses_ipv6_literal(proxy_url: Optional[str]) -> bool:
+        if not proxy_url:
+            return False
+        try:
+            host = urllib.parse.urlparse(proxy_url).hostname or ""
+            return ipaddress.ip_address(host).version == 6
+        except ValueError:
+            return False
+
     async def get_client(self) -> Any:
         if self._is_session_closed():
             if self._use_curl_cffi and CurlAsyncSession is not None:
@@ -308,6 +328,8 @@ class MyAgeClient:
                     "timeout": self.timeout,
                     "headers": self._base_headers(),
                 }
+                if CurlOpt is not None and hasattr(CurlOpt, "IPRESOLVE") and not self._proxy_uses_ipv6_literal(self.proxy):
+                    curl_kwargs["curl_options"] = {CurlOpt.IPRESOLVE: 1}
                 if self.proxy:
                     curl_kwargs["proxy"] = self._proxy_for_curl(self.proxy)
                 self._client = CurlAsyncSession(**curl_kwargs)
@@ -323,6 +345,10 @@ class MyAgeClient:
                     **transport_kwargs,
                 )
         return self._client
+
+    async def update_proxy(self, proxy_url: Optional[str]) -> None:
+        await self.close()
+        self.proxy = self._normalize_proxy_url(proxy_url)
 
     async def close(self):
         if self._client is not None and not self._is_session_closed():
@@ -408,7 +434,10 @@ class MyAgeClient:
                     log.warning(f"Network error on {path} ({e.__class__.__name__}). Retrying in {wait:.1f}s...")
                     await asyncio.sleep(wait)
                 else:
-                    raise MyAgeAPIError(f"Network error on {path} after {max_attempts} attempts: {e}")
+                    raise MyAgeAPIError(
+                        f"Network error on {path} after {max_attempts} attempts: {e}",
+                        is_network_error=True,
+                    )
             except MyAgeAPIError:
                 raise
             except (ImportError, ValueError) as e:

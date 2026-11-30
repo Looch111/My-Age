@@ -366,20 +366,61 @@ def _collect_proxy_usage(
     return enabled_hosts, enabled_subnets, all_hosts, all_subnets, all_urls
 
 
+def _collect_bad_proxy_hosts(
+    cooldown_file: Optional[str] = "sessions/cooldowns.json",
+    now_ts: Optional[float] = None,
+) -> set[str]:
+    if not cooldown_file:
+        return set()
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    bucket = load_cooldowns(cooldown_file).get("__proxies__") or {}
+    bad: set[str] = set()
+    for key, entry in bucket.items():
+        if not str(key).startswith("bad_host:"):
+            continue
+        until = entry.get("until", 0) if isinstance(entry, dict) else (entry or 0)
+        try:
+            if float(until) > ref_now:
+                bad.add(str(key)[len("bad_host:") :].lower())
+        except (TypeError, ValueError):
+            continue
+    return bad
+
+
+def mark_proxy_bad(
+    proxy_url: Optional[str],
+    ttl_seconds: float = 7200.0,
+    cooldown_file: str = "sessions/cooldowns.json",
+) -> None:
+    """Marks a proxy host temporarily unhealthy in cooldowns so other accounts avoid it."""
+    host, _ = extract_proxy_host_and_subnet(proxy_url)
+    if not host:
+        return
+    set_cooldown(
+        "__proxies__",
+        f"bad_host:{host}",
+        ttl_seconds,
+        cooldown_file=cooldown_file,
+    )
+
+
 def _proxy_conflict_score(
     proxy_url: Optional[str],
     usage: Tuple[Dict[str, int], Dict[str, int], Dict[str, int], Dict[str, int], Dict[str, int]],
-) -> Tuple[int, int, int, int, int]:
+    bad_hosts: Optional[set[str]] = None,
+) -> Tuple[int, int, int, int, int, int]:
     """
-    Lower score = cleaner proxy. Prioritizes avoiding sharing an IP host first,
-    then avoiding sharing an IPv4 /24 subnet, then avoiding exact duplicate URLs.
+    Lower score = cleaner, healthy proxy. Penalizes temporarily failed proxy hosts first,
+    then avoids sharing an IP host, then IPv4 /24 subnet, then exact duplicate URLs.
     """
     norm = normalize_proxy_url(proxy_url) if proxy_url else None
     if not norm:
-        return (999999, 999999, 999999, 999999, 999999)
+        return (999999, 999999, 999999, 999999, 999999, 999999)
     enabled_hosts, enabled_subnets, all_hosts, all_subnets, all_urls = usage
     host, subnet = extract_proxy_host_and_subnet(norm)
+    is_bad = 1 if (host and bad_hosts and host in bad_hosts) else 0
     return (
+        is_bad,
         enabled_hosts.get(host, 0) if host else 0,
         enabled_subnets.get(subnet, 0) if subnet else 0,
         all_hosts.get(host, 0) if host else 0,
@@ -393,11 +434,12 @@ def pick_unused_proxy(
     pool_path: str = "proxies.txt",
     exclude_proxies: Optional[set[str]] = None,
     exclude_account_idx: Optional[int] = None,
+    cooldown_file: Optional[str] = "sessions/cooldowns.json",
 ) -> Optional[str]:
     """
-    Picks the cleanest proxy from proxies.txt:
-    1) Unused host & unused /24 subnet
-    2) Unused host (if unique /24 subnets are exhausted)
+    Picks the cleanest healthy proxy from proxies.txt:
+    1) Healthy unused host & unused /24 subnet
+    2) Healthy unused host (if unique /24 subnets are exhausted)
     3) Least-shared proxy when pool capacity is smaller than account count
     """
     pool = load_proxy_pool(pool_path)
@@ -406,6 +448,7 @@ def pick_unused_proxy(
 
     accounts = config.get("accounts") or []
     usage = _collect_proxy_usage(accounts, exclude_account_idx=exclude_account_idx)
+    bad_hosts = _collect_bad_proxy_hosts(cooldown_file)
     excluded = {
         norm
         for raw in (exclude_proxies or set())
@@ -416,7 +459,7 @@ def pick_unused_proxy(
 
     best_idx = min(
         range(len(candidates)),
-        key=lambda idx: (*_proxy_conflict_score(candidates[idx], usage), idx),
+        key=lambda idx: (*_proxy_conflict_score(candidates[idx], usage, bad_hosts=bad_hosts), idx),
     )
     return candidates[best_idx]
 
@@ -424,6 +467,7 @@ def pick_unused_proxy(
 def rebalance_account_proxies(
     config: Dict[str, Any],
     pool_path: str = "proxies.txt",
+    cooldown_file: Optional[str] = "sessions/cooldowns.json",
 ) -> list[Dict[str, str]]:
     """
     Non-destructively ensures no two accounts share the same proxy URL, IP host, or /24
@@ -436,6 +480,7 @@ def rebalance_account_proxies(
     if not pool or not accounts:
         return []
 
+    bad_hosts = _collect_bad_proxy_hosts(cooldown_file)
     ordered_indices = [
         i for i, a in enumerate(accounts) if isinstance(a, dict) and a.get("enabled", True)
     ] + [
@@ -459,6 +504,7 @@ def rebalance_account_proxies(
             (cur_norm in claimed_urls)
             or (host is not None and host in claimed_hosts)
             or (subnet is not None and subnet in claimed_subnets)
+            or (host is not None and host in bad_hosts)
         )
         if is_dup:
             needs_repair.append(idx)
@@ -474,7 +520,7 @@ def rebalance_account_proxies(
         acc = accounts[idx]
         cur_norm = normalize_proxy_url(acc.get("proxy"))
         usage = _collect_proxy_usage(accounts, exclude_account_idx=idx)
-        cur_score = _proxy_conflict_score(cur_norm, usage)
+        cur_score = _proxy_conflict_score(cur_norm, usage, bad_hosts=bad_hosts)
 
         exclude_set = {cur_norm} if cur_norm else None
         best = pick_unused_proxy(
@@ -482,10 +528,11 @@ def rebalance_account_proxies(
             pool_path=pool_path,
             exclude_proxies=exclude_set,
             exclude_account_idx=idx,
+            cooldown_file=cooldown_file,
         )
         if not best or best == cur_norm:
             continue
-        best_score = _proxy_conflict_score(best, usage)
+        best_score = _proxy_conflict_score(best, usage, bad_hosts=bad_hosts)
         if best_score < cur_score:
             old_host, _ = extract_proxy_host_and_subnet(cur_norm)
             new_host, _ = extract_proxy_host_and_subnet(best)

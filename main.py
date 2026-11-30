@@ -14,7 +14,9 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from core.auth import (
+    HAS_TELETHON,
     TelethonQRLogin,
+    has_telethon_proxy_backend,
     render_qr_terminal,
     resolve_telethon_app_creds,
     test_proxy_connectivity,
@@ -188,13 +190,30 @@ def _has_connected_wallet(acc: Dict[str, Any]) -> bool:
     return bool(w.get("connected") or w.get("address"))
 
 
+def _warn_missing_telethon_proxy_backend(cfg: Dict[str, Any]) -> None:
+    if not HAS_TELETHON or has_telethon_proxy_backend():
+        return
+    needs_proxy = any(
+        a.get("enabled", True)
+        and (a.get("telethon") or {}).get("session_str")
+        and a.get("proxy")
+        and (a.get("telethon") or {}).get("use_proxy", True)
+        for a in cfg.get("accounts", [])
+    )
+    if needs_proxy:
+        log.warning(
+            "⚠️ 'python-socks' is not installed — proxied Telethon sessions are paused to prevent bare-IP leaks. "
+            "Run: pip install -r requirements.txt"
+        )
+
+
 def _print_startup_banner(cfg: Dict[str, Any]) -> None:
     """Displays a concise single-screen status overview at startup."""
     accounts = cfg.get("accounts", [])
     enabled = [a for a in accounts if a.get("enabled", True)]
     tg_linked = sum(1 for a in enabled if (a.get("telethon") or {}).get("session_str"))
     wallets_linked = sum(1 for a in enabled if _has_connected_wallet(a))
-    pool_count = len(load_proxy_pool())
+    pool_count = len(load_proxy_pool(PROXY_POOL_FILE))
     iv = cfg.get("intervals") or {}
     interval_h = float(resolve_routine_interval(cfg)) / 3600.0
     quiet_txt = (
@@ -209,6 +228,7 @@ def _print_startup_banner(cfg: Dict[str, Any]) -> None:
         f"TON Wallets: {wallets_linked}/{len(enabled)}\n"
         f"  Proxies: {pool_count} in pool · Interval: ~{interval_h:.1f}h · Quiet Hours: {quiet_txt}\n"
     )
+    _warn_missing_telethon_proxy_backend(cfg)
 
 
 async def run_single_round(
@@ -280,6 +300,7 @@ async def run_single_round(
                 full_config=full_config,
                 config_file=CONFIG_FILE,
                 proxy_pacer=proxy_pacer,
+                proxy_pool_file=PROXY_POOL_FILE,
             )
             try:
                 res = await worker.run_cycle()
@@ -327,6 +348,7 @@ async def run_daemon(config: Dict[str, Any]):
         log.info(f"🚀 Daemon & Telegram Hub active · interval ~{routine_interval / 3600:.1f}h")
     else:
         log.info(f"🚀 Headless daemon active (no Telegram Hub configured) · interval ~{routine_interval / 3600:.1f}h")
+    _warn_missing_telethon_proxy_backend(config)
 
     empty_logged = False
     try:

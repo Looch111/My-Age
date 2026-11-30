@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import html
 import json
 import os
@@ -9,7 +10,6 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from core.logger import log
-from core.notifier import TelegramNotifier
 from core.utils import (
     append_proxies_to_pool,
     atomic_write_json,
@@ -17,8 +17,10 @@ from core.utils import (
     extract_init_data_from_url,
     extract_tg_user_id,
     format_duration_short,
+    get_cooldown_entry,
     init_data_age_seconds,
     inspect_vault_state,
+    is_in_cooldown,
     load_proxy_pool,
     normalize_proxy_url,
     pick_unused_proxy,
@@ -58,6 +60,7 @@ class TelegramHub:
 
     STATE_FILE = "sessions/hub_state.json"
     CONFIG_FILE = "config.json"
+    COOLDOWN_FILE = "sessions/cooldowns.json"
 
     def __init__(self, bot_token: str, allowed_chat_id: str, bot_orchestrator=None):
         self.bot_token = bot_token.strip()
@@ -279,6 +282,21 @@ class TelegramHub:
             await self.delete_message(self.allowed_chat_id, self.temp_prompt_id)
             self.temp_prompt_id = None
 
+    def _is_account_telethon_revoked(self, acc: Dict[str, Any]) -> bool:
+        telethon_cfg = acc.get("telethon") or {}
+        session_str = telethon_cfg.get("session_str") or ""
+        if not session_str:
+            return False
+        uid = extract_tg_user_id(acc.get("init_data", "")) or telethon_cfg.get("tg_id")
+        acct_key = f"tg:{uid}" if uid is not None else f"name:{acc.get('name', 'Account')}"
+        session_fp = hashlib.sha256(session_str.encode("utf-8", errors="replace")).hexdigest()[:16]
+        entry = get_cooldown_entry(acct_key, "telethon_revoked", cooldown_file=self.COOLDOWN_FILE)
+        return (
+            isinstance(entry, dict)
+            and entry.get("fp") == session_fp
+            and is_in_cooldown(acct_key, "telethon_revoked", cooldown_file=self.COOLDOWN_FILE)
+        )
+
     def _get_selected_account(self, config: Dict[str, Any]) -> tuple[int, Optional[Dict[str, Any]]]:
         accounts = config.get("accounts", [])
         if not accounts:
@@ -457,17 +475,26 @@ class TelegramHub:
             proxy_str = f"🌐 {html.escape(proxy_val.split('@')[-1])}" if proxy_val else "Direct (No Proxy)"
 
             has_telethon = bool((acc.get("telethon") or {}).get("session_str"))
+            telethon_revoked = has_telethon and self._is_account_telethon_revoked(acc)
             age_secs = init_data_age_seconds(acc.get("init_data", ""))
             if age_secs is None:
-                auth_str = "🔴 No initData" + (" (Auto-Refresh Ready)" if has_telethon else "")
+                if telethon_revoked:
+                    auth_str = "🔴 Telethon Revoked — Run --login or paste initData"
+                elif has_telethon:
+                    auth_str = "🔴 No initData (Auto-Refresh Ready)"
+                else:
+                    auth_str = "🔴 No initData"
             else:
                 rem_hours = max(0.0, 24.0 - (age_secs / 3600.0))
                 if rem_hours <= 0.0:
-                    auth_str = (
-                        "🟡 Expired — Auto-Refresh on next run"
-                        if has_telethon
-                        else "🔴 Expired — paste initData or run --login"
-                    )
+                    if telethon_revoked:
+                        auth_str = "🔴 Telethon Revoked — Run --login or paste initData"
+                    elif has_telethon:
+                        auth_str = "🟡 Expired — Auto-Refresh on next run"
+                    else:
+                        auth_str = "🔴 Expired — paste initData or run --login"
+                elif telethon_revoked:
+                    auth_str = f"🟡 Manual initData ({rem_hours:.1f}h left · Telethon Revoked)"
                 elif has_telethon:
                     auth_str = f"🟢 Auto-Refresh ({rem_hours:.1f}h TTL left)"
                 else:
@@ -1106,12 +1133,12 @@ class TelegramHub:
                     from bot import AccountWorker
 
                     self.set_cycle_progress(0, 1)
-                    auth_notifier = TelegramNotifier(self.bot_token, self.allowed_chat_id)
                     worker = AccountWorker(
                         acc,
-                        notifier=auth_notifier,
+                        notifier=None,
                         full_config=cfg,
                         config_file=self.CONFIG_FILE,
+                        cooldown_file=self.COOLDOWN_FILE,
                     )
                     try:
                         res = await worker.run_cycle()

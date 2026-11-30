@@ -17,16 +17,48 @@ from core.utils import (
 try:
     from telethon import TelegramClient, functions
     from telethon.errors import (
+        AuthKeyUnregisteredError,
         FloodWaitError,
         PasswordHashInvalidError,
         SessionPasswordNeededError,
+        SessionRevokedError,
         UserAlreadyParticipantError,
+        UserDeactivatedBanError,
+        UserDeactivatedError,
     )
     from telethon.sessions import StringSession
 
     HAS_TELETHON = True
+    _REVOKED_ERRORS: Tuple[type, ...] = (
+        AuthKeyUnregisteredError,
+        SessionRevokedError,
+        UserDeactivatedBanError,
+        UserDeactivatedError,
+    )
 except ImportError:  # pragma: no cover
     HAS_TELETHON = False
+    _REVOKED_ERRORS = ()
+
+try:
+    import python_socks  # type: ignore[import-untyped]
+
+    HAS_PYTHON_SOCKS = True
+except ImportError:  # pragma: no cover
+    python_socks = None
+    HAS_PYTHON_SOCKS = False
+
+try:
+    import socks  # type: ignore[import-untyped]
+
+    HAS_PYSOCKS = True
+except ImportError:  # pragma: no cover
+    socks = None
+    HAS_PYSOCKS = False
+
+
+def has_telethon_proxy_backend() -> bool:
+    """Telethon ignores proxy= unless python-socks is installed."""
+    return HAS_PYTHON_SOCKS
 
 try:
     import qrcode
@@ -90,14 +122,11 @@ def resolve_telethon_app_creds(
 
 
 def parse_telethon_proxy(proxy_url: Optional[str]) -> Optional[tuple]:
-    """Converts a proxy URL or Webshare IP:PORT:USER:PASS string into a PySocks tuple."""
+    """Converts a proxy URL or Webshare IP:PORT:USER:PASS string into a Telethon proxy tuple."""
     normalized = normalize_proxy_url(proxy_url)
     if not normalized:
         return None
-    try:
-        import socks
-    except ImportError:
-        log.warning("PySocks is not installed; Telethon will connect without proxy.")
+    if not (HAS_PYTHON_SOCKS or HAS_PYSOCKS):
         return None
 
     parsed = urllib.parse.urlparse(normalized)
@@ -106,11 +135,11 @@ def parse_telethon_proxy(proxy_url: Optional[str]) -> Optional[tuple]:
 
     scheme = (parsed.scheme or "").lower()
     scheme_map = {
-        "socks5": socks.SOCKS5,
-        "socks5h": socks.SOCKS5,
-        "socks4": socks.SOCKS4,
-        "http": socks.HTTP,
-        "https": socks.HTTP,
+        "socks5": "socks5",
+        "socks5h": "socks5",
+        "socks4": "socks4",
+        "http": "http",
+        "https": "http",
     }
     proxy_type = scheme_map.get(scheme)
     if proxy_type is None:
@@ -127,21 +156,55 @@ async def test_proxy_connectivity(
     target_port: int = 443,
     timeout: float = 6.0,
 ) -> Tuple[bool, str]:
-    """Tests whether a proxy can reach Telegram's MTProto endpoint within timeout seconds."""
+    """Tests whether a proxy can reach target_host:target_port within timeout seconds."""
     if not proxy_url:
         return True, "Direct connection"
 
     parsed_tuple = parse_telethon_proxy(proxy_url)
     if not parsed_tuple:
-        return False, "Invalid proxy format or PySocks unavailable"
+        return False, "Invalid proxy format or proxy backend unavailable"
+
+    ptype, phost, pport, rdns, puser, ppass = parsed_tuple
+
+    if HAS_PYTHON_SOCKS:
+        from python_socks import ProxyType
+        from python_socks.async_.asyncio import Proxy as AsyncProxy
+
+        type_map = {
+            "socks5": ProxyType.SOCKS5,
+            "socks4": ProxyType.SOCKS4,
+            "http": ProxyType.HTTP,
+        }
+        proxy_obj = AsyncProxy.create(
+            proxy_type=type_map[ptype],
+            host=phost,
+            port=pport,
+            username=puser,
+            password=ppass,
+            rdns=rdns,
+        )
+        try:
+            sock = await proxy_obj.connect(dest_host=target_host, dest_port=target_port, timeout=timeout)
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return True, f"Proxy {phost}:{pport} reachable"
+        except Exception as e:
+            msg = str(e).strip() or type(e).__name__
+            return False, f"Proxy {phost}:{pport} failed ({type(e).__name__}: {msg})"
 
     def _probe() -> Tuple[bool, str]:
-        import socks
-
+        if not HAS_PYSOCKS or socks is None:
+            return False, "Proxy backend (python-socks / PySocks) unavailable"
+        type_map = {
+            "socks5": socks.SOCKS5,
+            "socks4": socks.SOCKS4,
+            "http": socks.HTTP,
+        }
         sock = socks.socksocket()
         sock.settimeout(timeout)
-        ptype, phost, pport, rdns, puser, ppass = parsed_tuple
-        sock.set_proxy(ptype, phost, pport, rdns=rdns, username=puser, password=ppass)
+        sock.set_proxy(type_map[ptype], phost, pport, rdns=rdns, username=puser, password=ppass)
         try:
             sock.connect((target_host, target_port))
             return True, f"Proxy {phost}:{pport} reachable"
@@ -252,7 +315,12 @@ class TelethonAuth:
         self.phone = phone
         self.platform = platform or "tdesktop"
         self.use_proxy = use_proxy
+        self._raw_proxy_url = normalize_proxy_url(proxy) if proxy else None
         self.proxy = parse_telethon_proxy(proxy) if (proxy and use_proxy) else None
+
+    def update_proxy(self, proxy_url: Optional[str]) -> None:
+        self._raw_proxy_url = normalize_proxy_url(proxy_url) if proxy_url else None
+        self.proxy = parse_telethon_proxy(proxy_url) if (proxy_url and self.use_proxy) else None
 
     @property
     def is_configured(self) -> bool:
@@ -293,13 +361,23 @@ class TelethonAuth:
         raw_init = extract_init_data_from_url(res.url)
         return raw_init if ("hash=" in raw_init and "auth_date=" in raw_init) else None
 
-    async def get_fresh_init_data(self) -> Optional[str]:
-        """Connects via StringSession, requests @MyAgeApp WebView, and returns fresh initData."""
+    async def get_fresh_init_data_detailed(self) -> Tuple[Optional[str], str]:
+        """
+        Connects via StringSession, requests @MyAgeApp WebView, and returns (init_data, status).
+        status is one of: 'ok', 'revoked', 'missing_proxy_dep', 'floodwait',
+        'not_configured', 'missing_telethon', 'network', 'error'.
+        """
         if not HAS_TELETHON:
             log.warning("Telethon is not installed. Run: .venv/bin/pip install -r requirements.txt")
-            return None
+            return None, "missing_telethon"
         if not self.is_configured:
-            return None
+            return None, "not_configured"
+        if self.use_proxy and self._raw_proxy_url and not HAS_PYTHON_SOCKS:
+            log.error(
+                "Telethon proxy is configured, but 'python-socks' is not installed — refusing "
+                "bare-IP Telegram connection. Run: pip install -r requirements.txt"
+            )
+            return None, "missing_proxy_dep"
 
         log.debug("Refreshing My Age initData via Telegram StringSession...")
         client = self._build_client()
@@ -307,23 +385,34 @@ class TelethonAuth:
             await client.connect()
             if not await client.is_user_authorized():
                 log.error(f"Telethon session for {self.phone or 'account'} is not authorized or was revoked.")
-                return None
+                return None, "revoked"
 
             init_data = await self.request_myage_webview(client, platform=self.platform)
             if init_data:
                 log.debug("Successfully obtained fresh initData via Telethon!")
-                return init_data
+                return init_data, "ok"
 
             log.warning("WebView response did not include valid tgWebAppData.")
-            return None
+            return None, "error"
+        except _REVOKED_ERRORS as e:
+            log.error(f"Telethon session for {self.phone or 'account'} was revoked/unregistered ({e.__class__.__name__}).")
+            return None, "revoked"
         except FloodWaitError as e:
             log.warning(f"Telegram FloodWait during initData refresh: wait {e.seconds}s.")
-            return None
+            return None, "floodwait"
+        except (OSError, asyncio.TimeoutError, ConnectionError) as e:
+            log.warning(f"Network error refreshing initData via Telethon: {e}")
+            return None, "network"
         except Exception as e:
             log.error(f"Error refreshing initData via Telethon: {e}")
-            return None
+            return None, "error"
         finally:
             await client.disconnect()
+
+    async def get_fresh_init_data(self) -> Optional[str]:
+        """Connects via StringSession, requests @MyAgeApp WebView, and returns fresh initData."""
+        data, _ = await self.get_fresh_init_data_detailed()
+        return data
 
     async def join_channel(self, channel_link_or_username: str) -> bool:
         """Joins a Telegram channel/chat via MTProto when needed for partner tasks."""
@@ -385,6 +474,7 @@ class TelethonQRLogin:
     ):
         self.api_id = int(api_id)
         self.api_hash = str(api_hash).strip()
+        self._raw_proxy_url = normalize_proxy_url(proxy_url) if proxy_url else None
         self.proxy = parse_telethon_proxy(proxy_url) if proxy_url else None
         self.platform = platform or "tdesktop"
         self.seed = seed
@@ -401,6 +491,11 @@ class TelethonQRLogin:
         """
         if not HAS_TELETHON:
             raise RuntimeError("Telethon is not installed. Run: .venv/bin/pip install -r requirements.txt")
+        if self._raw_proxy_url and not HAS_PYTHON_SOCKS:
+            raise RuntimeError(
+                "Proxy configured for QR login, but 'python-socks' is not installed. "
+                "Run: pip install -r requirements.txt"
+            )
 
         device_kwargs = _telethon_device_kwargs(self.platform, self.seed or str(self.api_id))
         client = TelegramClient(
