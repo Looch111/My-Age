@@ -10,6 +10,7 @@ sessions/
 config.json
 .env
 proxies.txt
+proxies_tg.txt
 .venv/
 env/
 

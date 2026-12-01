@@ -15,23 +15,37 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from core.auth import (
     HAS_TELETHON,
+    TelethonOTPLogin,
     TelethonQRLogin,
+    TelethonSessionImporter,
+    _LEGACY_DESKTOP_PROFILES,
+    _parse_api_apps_env,
+    _resolve_sqlite_path,
     has_telethon_proxy_backend,
+    normalize_device_profile,
+    pick_unique_telethon_device,
     render_qr_terminal,
+    resolve_account_telethon_proxy,
     resolve_telethon_app_creds,
     test_proxy_connectivity,
 )
-from core.client import MyAgeClient, ProxyPacer
+from core.client import HAS_CURL_CFFI, MyAgeClient, ProxyPacer
 from core.logger import log, set_console_verbosity
 from core.notifier import TelegramNotifier
 from core.telegram_hub import TelegramHub
-from core.wallet import short_wallet_address
+from core.wallet import has_ton_wallet_support, short_wallet_address
 from core.utils import (
+    account_key_for_config,
     atomic_write_json,
+    clear_account_auth_cooldowns,
     default_config,
+    extract_proxy_host_and_subnet,
     extract_tg_user_id,
+    get_cooldown_entry,
     init_data_age_seconds,
+    is_in_cooldown,
     load_env_file,
+    load_mtproto_proxy_pool,
     load_proxy_pool,
     merge_config_defaults,
     normalize_phone,
@@ -48,6 +62,8 @@ from bot import AccountWorker
 
 CONFIG_FILE = "config.json"
 PROXY_POOL_FILE = "proxies.txt"
+TG_PROXY_POOL_FILE = "proxies_tg.txt"
+COOLDOWN_FILE = "sessions/cooldowns.json"
 
 
 def _default_config() -> Dict[str, Any]:
@@ -196,14 +212,28 @@ def _has_connected_wallet(acc: Dict[str, Any]) -> bool:
     return bool(w.get("connected") or w.get("address"))
 
 
+def _is_account_revoked(acc: Dict[str, Any], cooldown_file: str = COOLDOWN_FILE) -> bool:
+    tg = acc.get("telethon") or {}
+    sess = tg.get("session_str") or ""
+    if not sess:
+        return False
+    acct_key = account_key_for_config(acc)
+    fp = hashlib.sha256(sess.encode("utf-8", errors="replace")).hexdigest()[:16]
+    entry = get_cooldown_entry(acct_key, "telethon_revoked", cooldown_file=cooldown_file)
+    return (
+        isinstance(entry, dict)
+        and entry.get("fp") == fp
+        and is_in_cooldown(acct_key, "telethon_revoked", cooldown_file=cooldown_file)
+    )
+
+
 def _warn_missing_telethon_proxy_backend(cfg: Dict[str, Any]) -> None:
     if not HAS_TELETHON or has_telethon_proxy_backend():
         return
     needs_proxy = any(
         a.get("enabled", True)
         and (a.get("telethon") or {}).get("session_str")
-        and a.get("proxy")
-        and (a.get("telethon") or {}).get("use_proxy", True)
+        and resolve_account_telethon_proxy(a)[1]
         for a in cfg.get("accounts", [])
     )
     if needs_proxy:
@@ -217,7 +247,10 @@ def _print_startup_banner(cfg: Dict[str, Any]) -> None:
     """Displays a concise single-screen status overview at startup."""
     accounts = cfg.get("accounts", [])
     enabled = [a for a in accounts if a.get("enabled", True)]
-    tg_linked = sum(1 for a in enabled if (a.get("telethon") or {}).get("session_str"))
+    tg_revoked = sum(1 for a in enabled if _is_account_revoked(a))
+    tg_active = sum(
+        1 for a in enabled if (a.get("telethon") or {}).get("session_str") and not _is_account_revoked(a)
+    )
     wallets_linked = sum(1 for a in enabled if _has_connected_wallet(a))
     pool_count = len(load_proxy_pool(PROXY_POOL_FILE))
     iv = cfg.get("intervals") or {}
@@ -227,10 +260,11 @@ def _print_startup_banner(cfg: Dict[str, Any]) -> None:
         if iv.get("quiet_hours_enabled", True)
         else "Off"
     )
+    tg_label = f"{tg_active}/{len(enabled)}" + (f" ({tg_revoked} REVOKED)" if tg_revoked else "")
     print(
         "\n⚡ MY AGE AUTOMATION\n"
         f"  Accounts: {len(enabled)} enabled ({len(accounts)} total) · "
-        f"QR Auto-Refresh: {tg_linked}/{len(enabled)} · "
+        f"TG Sessions: {tg_label} · "
         f"TON Wallets: {wallets_linked}/{len(enabled)}\n"
         f"  Proxies: {pool_count} in pool · Interval: ~{interval_h:.1f}h · Quiet Hours: {quiet_txt}\n"
     )
@@ -460,7 +494,16 @@ def _print_accounts_status(cfg: Dict[str, Any]) -> None:
     for idx, acc in enumerate(accounts, start=1):
         tg = acc.get("telethon") or {}
         phone = tg.get("phone") or "-"
-        linked = "QR/Telethon Linked" if tg.get("session_str") else "No Telethon session"
+        tg_proxy, use_tg_proxy = resolve_account_telethon_proxy(acc)
+        tg_host = extract_proxy_host_and_subnet(tg_proxy)[0] if (use_tg_proxy and tg_proxy) else "Direct"
+        dev = tg.get("device") or {}
+        dev_label = dev.get("device_model") or "Default"
+        if not tg.get("session_str"):
+            linked = "⚪ No Telethon session"
+        elif _is_account_revoked(acc):
+            linked = f"🔴 REVOKED (Re-Link Needed) [{tg_host}]"
+        else:
+            linked = f"🟢 Active ({tg_host} · {dev_label})"
         age = init_data_age_seconds(acc.get("init_data", ""))
         if age is None:
             ttl = "No initData"
@@ -545,24 +588,66 @@ async def _prompt_line_with_timeout(
                 pass
 
 
+def _build_tg_proxy_dedup_view(
+    cfg: Dict[str, Any], exclude_account_idx: Optional[int] = None
+) -> Dict[str, Any]:
+    """Builds a non-mutating proxy usage view covering both HTTP and pinned MTProto proxies."""
+    accounts = cfg.get("accounts", [])
+    view_accs: List[Dict[str, Any]] = []
+    seen_other_http: set[str] = set()
+    extra_mtproto: List[Dict[str, Any]] = []
+    for idx, acc in enumerate(accounts):
+        if not isinstance(acc, dict):
+            view_accs.append({})
+            continue
+        http_p = normalize_proxy_url(acc.get("proxy"))
+        view_accs.append({"enabled": acc.get("enabled", True), "proxy": http_p})
+        if exclude_account_idx is not None and idx == exclude_account_idx:
+            continue
+        if http_p:
+            seen_other_http.add(http_p)
+        mt_p, use_mt = resolve_account_telethon_proxy(acc)
+        if use_mt and mt_p and mt_p not in seen_other_http:
+            extra_mtproto.append({"enabled": acc.get("enabled", True), "proxy": mt_p})
+    return {"accounts": [*view_accs, *extra_mtproto]}
+
+
 async def _resolve_qr_proxy_choice(
     link_idx: Optional[int], cfg: Dict[str, Any]
 ) -> Tuple[Optional[str], bool]:
     """
     Tests account/pool proxy reachability for Telegram MTProto login and lets the
-    user enter a working proxy, pick from proxies.txt, or connect directly for TG.
+    user enter a custom proxy, pick from proxies_tg.txt/proxies.txt, or go Direct.
     """
     accounts = cfg.get("accounts", [])
-    saved_proxy = normalize_proxy_url(accounts[link_idx].get("proxy")) if link_idx is not None else None
+    tg_pool = load_proxy_pool(TG_PROXY_POOL_FILE)
+    active_pool_file = TG_PROXY_POOL_FILE if tg_pool else PROXY_POOL_FILE
+    dedup_cfg = _build_tg_proxy_dedup_view(cfg, exclude_account_idx=link_idx)
+
+    saved_proxy: Optional[str] = None
+    if link_idx is not None and 0 <= link_idx < len(accounts):
+        acc = accounts[link_idx]
+        tg = acc.get("telethon") or {}
+        if tg.get("mtproto_proxy"):
+            saved_proxy = normalize_proxy_url(tg.get("mtproto_proxy"))
+        elif tg.get("use_proxy") is False:
+            saved_proxy = None
+        elif tg_pool:
+            saved_proxy = pick_unused_proxy(
+                dedup_cfg, pool_path=TG_PROXY_POOL_FILE, exclude_account_idx=link_idx
+            )
+        else:
+            saved_proxy = normalize_proxy_url(acc.get("proxy"))
+
     candidate_proxy = saved_proxy or pick_unused_proxy(
-        cfg, pool_path=PROXY_POOL_FILE, exclude_account_idx=link_idx
+        dedup_cfg, pool_path=active_pool_file, exclude_account_idx=link_idx
     )
     tried_proxies = set()
 
     while True:
         if not candidate_proxy:
             raw = await _prompt_line(
-                "Proxy URL / IP:PORT:USER:PASS (press Enter for direct Telegram connection): "
+                "Telegram MTProto Proxy URL / IP:PORT:USER:PASS (press Enter for Direct connection): "
             )
             if not raw:
                 return None, False
@@ -573,7 +658,7 @@ async def _resolve_qr_proxy_choice(
             candidate_proxy = norm
 
         tried_proxies.add(candidate_proxy)
-        print(f"Testing proxy {candidate_proxy.split('@')[-1]} against Telegram DC...")
+        print(f"Testing Telegram MTProto proxy {candidate_proxy.split('@')[-1]} against Telegram DC...")
         ok, info = await test_proxy_connectivity(candidate_proxy)
         if ok:
             print(f"✅ {info}")
@@ -582,9 +667,9 @@ async def _resolve_qr_proxy_choice(
         print(f"⚠️ {info}")
         print(
             "Options:\n"
-            "  [1] Enter a new working proxy (saves to account)\n"
-            "  [2] Pick another proxy from proxies.txt\n"
-            "  [3] Connect directly for Telegram QR/refresh (keeps HTTP proxy untouched)"
+            "  [1] Enter a new working Telegram proxy (pinned as MTProto proxy)\n"
+            f"  [2] Pick another proxy from {active_pool_file}\n"
+            "  [3] Connect directly for Telegram login/refresh (keeps HTTP WebApp proxy untouched)"
         )
         choice = await _prompt_line("Select [1/2/3] (default 3): ")
         if choice == "1":
@@ -595,29 +680,36 @@ async def _resolve_qr_proxy_choice(
                 continue
             candidate_proxy = norm
         elif choice == "2":
-            pool = load_proxy_pool(PROXY_POOL_FILE)
+            pool = load_proxy_pool(active_pool_file)
             if not pool or all(p in tried_proxies for p in pool):
-                print("❌ No more untried proxies left in proxies.txt.")
+                print(f"❌ No more untried proxies left in {active_pool_file}.")
+                candidate_proxy = None
             else:
                 candidate_proxy = pick_unused_proxy(
-                    cfg,
-                    pool_path=PROXY_POOL_FILE,
+                    dedup_cfg,
+                    pool_path=active_pool_file,
                     exclude_proxies=tried_proxies,
                     exclude_account_idx=link_idx,
                 )
         else:
-            return (saved_proxy or candidate_proxy), False
+            return None, False
 
 
 async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
     """
-    Interactive multi-account terminal QR-code onboarding wizard.
+    Interactive multi-account Telegram onboarding & revocation-recovery wizard
+    supporting QR Code Scan, Phone + OTP Code, and StringSession Import, with
+    pinned InitConnection device profiles and strict HTTP/MTProto proxy isolation.
     Returns True if the user chooses to start the 24/7 daemon right afterwards.
     """
     cfg = load_config()
+    if not HAS_TELETHON:
+        print("\n❌ Telethon is not installed. Run: pip install -r requirements.txt")
+        return False
+
     api_id, api_hash = resolve_telethon_app_creds(cfg)
     if not api_id or not api_hash:
-        print("\nTelegram API credentials (from https://my.telegram.org) are required for QR login.")
+        print("\nTelegram API credentials (from https://my.telegram.org) are required.")
         raw_id = await _prompt_line("Enter TELEGRAM_API_ID: ")
         raw_hash = await _prompt_line("Enter TELEGRAM_API_HASH: ")
         if not raw_id.isdigit() or not raw_hash:
@@ -626,13 +718,13 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
         update_env_values({"TELEGRAM_API_ID": raw_id, "TELEGRAM_API_HASH": raw_hash})
         api_id, api_hash = int(raw_id), raw_hash
 
-    print("\n📱 Telegram QR Multi-Account Onboarding")
-    print("On your phone: Telegram -> Settings -> Devices -> Link Desktop Device")
+    print("\n📱 Telegram Multi-Account Onboarding & Session Recovery")
+    print("Tip: Keep Telegram on a sticky residential/ISP proxy or clean Direct IP (proxies_tg.txt).")
 
     while True:
         _print_accounts_status(cfg)
         entry = await _prompt_line(
-            "\nEnter phone number (e.g. +234...) or account # to connect (or type 'done' to finish): "
+            "\nEnter phone number (e.g. +234...) or account # to link/recover (or 'done'): "
         )
         if not entry or entry.lower() in ("done", "exit", "quit", "q", "start"):
             break
@@ -664,42 +756,184 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
                     platform = existing.get("platform", "tdesktop")
                     break
 
-        chosen_proxy, use_tg_proxy = await _resolve_qr_proxy_choice(link_idx, cfg)
-        qr_helper = TelethonQRLogin(
-            api_id=api_id,
-            api_hash=api_hash,
-            proxy_url=chosen_proxy if use_tg_proxy else None,
-            platform=platform,
-            seed=expected_phone or str(link_idx or 0),
-        )
+        target_acc_cfg = accounts[link_idx] if link_idx is not None else None
+        acc_api_id, acc_api_hash = resolve_telethon_app_creds(cfg, account_cfg=target_acc_cfg)
+        acc_api_id = acc_api_id or api_id
+        acc_api_hash = acc_api_hash or api_hash
 
-        def _show_qr(url: str, attempt: int) -> None:
-            print(f"\n--- Scan QR Code (attempt {attempt}, wait ~25s auto-refresh) ---")
-            print(render_qr_terminal(url))
-            print("Open Telegram on phone -> Settings -> Devices -> Link Desktop Device\n")
+        # Routing selection for Telegram MTProto (strictly isolated from MyAge HTTP proxy)
+        tg_pool = load_proxy_pool(TG_PROXY_POOL_FILE)
+        print(
+            "\nTelegram MTProto routing:\n"
+            f"  [1] Sticky Proxy ({TG_PROXY_POOL_FILE if tg_pool else PROXY_POOL_FILE} / saved) (default)\n"
+            "  [2] Direct Telegram connection (no MTProto proxy; keeps HTTP WebApp proxy)\n"
+            "  [3] Enter custom ISP/Residential proxy for Telegram"
+        )
+        route_choice = await _prompt_line("Routing [1/2/3] (default 1): ")
+        used_dedicated_tg_pool = bool(tg_pool)
+        if route_choice == "2":
+            chosen_mtproto_proxy, use_tg_proxy = None, False
+        elif route_choice == "3":
+            chosen_mtproto_proxy, use_tg_proxy = None, False
+            while True:
+                raw_custom = await _prompt_line("Enter custom Telegram proxy (IP:PORT:USER:PASS or socks5://...): ")
+                if not raw_custom:
+                    break
+                norm_custom = normalize_proxy_url(raw_custom)
+                if not norm_custom:
+                    print("❌ Invalid proxy format.")
+                    continue
+                print(f"Testing Telegram MTProto proxy {norm_custom.split('@')[-1]}...")
+                ok_c, info_c = await test_proxy_connectivity(norm_custom)
+                if ok_c:
+                    print(f"✅ {info_c}")
+                    chosen_mtproto_proxy, use_tg_proxy = norm_custom, True
+                    used_dedicated_tg_pool = True  # Don't overwrite general HTTP proxy
+                    break
+                print(f"⚠️ {info_c}")
+                retry_c = await _prompt_line("Try another proxy? [Y/n]: ")
+                if retry_c.lower() in ("n", "no"):
+                    break
+        else:
+            chosen_mtproto_proxy, use_tg_proxy = await _resolve_qr_proxy_choice(link_idx, cfg)
+
+        if use_tg_proxy and chosen_mtproto_proxy and not has_telethon_proxy_backend():
+            print(
+                "❌ 'python-socks' is not installed on this machine — Telegram cannot use proxies without it.\n"
+                "   Run: pip install -r requirements.txt  (or choose Direct connection [2])."
+            )
+            continue
+
+        # Method choice: QR Code vs Phone+OTP vs StringSession Import
+        print(
+            "\nLogin method:\n"
+            "  [1] QR Code Scan (default — scan in Telegram -> Settings -> Devices)\n"
+            "  [2] Phone + OTP Code (recommended if QR sessions get revoked quickly)\n"
+            "  [3] Paste existing Telethon StringSession"
+        )
+        method_choice = await _prompt_line("Method [1/2/3] (default 1): ")
+
+        was_revoked = bool(target_acc_cfg and _is_account_revoked(target_acc_cfg))
+        base_seed = expected_phone or str(link_idx if link_idx is not None else len(accounts))
+        dev_seed = f"{base_seed}:{int(time.time())}" if was_revoked else base_seed
+        pinned_device = pick_unique_telethon_device(
+            cfg,
+            seed=dev_seed,
+            platform=platform,
+            exclude_account_idx=None if was_revoked else link_idx,
+        )
 
         async def _ask_2fa() -> str:
             return await asyncio.to_thread(
                 getpass.getpass, "🔐 Two-Step Verification active. Enter 2FA password: "
             )
 
-        try:
-            res = await qr_helper.login_interactive(on_qr_url=_show_qr, on_need_2fa=_ask_2fa)
-        except Exception as e:
-            print(f"❌ QR login failed: {e}")
-            continue
+        res: Optional[Dict[str, Any]] = None
+        if method_choice == "2":
+            otp_phone = expected_phone
+            if not otp_phone:
+                raw_p = await _prompt_line("Enter phone number with country code (e.g. +234...): ")
+                otp_phone = normalize_phone(raw_p)
+            if not otp_phone:
+                print("❌ Valid phone number with country code is required for Phone + OTP login.")
+                continue
+            expected_phone = otp_phone
+
+            otp_helper = TelethonOTPLogin(
+                api_id=acc_api_id,
+                api_hash=acc_api_hash,
+                phone=otp_phone,
+                proxy_url=chosen_mtproto_proxy if use_tg_proxy else None,
+                platform=platform,
+                device_profile=pinned_device,
+            )
+            try:
+                sent = await otp_helper.send_code()
+                print(f"📩 Code sent {sent['delivery']} to {otp_phone}.")
+            except Exception as e:
+                print(f"❌ Failed to send OTP code: {e}")
+                continue
+
+            for code_try in range(1, 4):
+                code_in = await _prompt_line("Enter Telegram verification code (or 'cancel'): ")
+                if not code_in or code_in.lower() == "cancel":
+                    break
+                try:
+                    status, payload = await otp_helper.submit_code(code_in)
+                    if status == "ok":
+                        res = payload
+                        break
+                    if status == "2fa_needed":
+                        for pw_try in range(1, 4):
+                            pw = await _ask_2fa()
+                            try:
+                                res = await otp_helper.submit_2fa(pw)
+                                break
+                            except Exception as pw_err:
+                                if "PasswordHashInvalid" in type(pw_err).__name__ and pw_try < 3:
+                                    print("⚠️ Incorrect 2FA password. Try again.")
+                                    continue
+                                raise
+                        break
+                except Exception as otp_err:
+                    ename = type(otp_err).__name__
+                    if "PhoneCodeInvalid" in ename and code_try < 3:
+                        print("⚠️ Invalid OTP code. Please try again.")
+                        continue
+                    print(f"❌ Phone OTP login failed: {otp_err}")
+                    break
+            if res is None:
+                continue
+
+        elif method_choice == "3":
+            raw_sess = await asyncio.to_thread(
+                getpass.getpass, "Paste Telethon StringSession (hidden input): "
+            )
+            try:
+                res = await TelethonSessionImporter.verify_and_extract(
+                    api_id=acc_api_id,
+                    api_hash=acc_api_hash,
+                    session_str=raw_sess,
+                    proxy_url=chosen_mtproto_proxy if use_tg_proxy else None,
+                    platform=platform,
+                    device_profile=pinned_device,
+                )
+            except Exception as imp_err:
+                print(f"❌ StringSession import failed: {imp_err}")
+                continue
+
+        else:
+            qr_helper = TelethonQRLogin(
+                api_id=acc_api_id,
+                api_hash=acc_api_hash,
+                proxy_url=chosen_mtproto_proxy if use_tg_proxy else None,
+                platform=platform,
+                seed=dev_seed,
+                device_profile=pinned_device,
+            )
+
+            def _show_qr(url: str, attempt: int) -> None:
+                print(f"\n--- Scan QR Code (attempt {attempt}, wait ~25s auto-refresh) ---")
+                print(render_qr_terminal(url))
+                print("Open Telegram on phone -> Settings -> Devices -> Link Desktop Device\n")
+
+            try:
+                res = await qr_helper.login_interactive(on_qr_url=_show_qr, on_need_2fa=_ask_2fa)
+            except Exception as e:
+                print(f"❌ QR login failed: {e}")
+                continue
 
         scanned_phone = res.get("phone") or ""
         if expected_phone and scanned_phone and expected_phone.lstrip("+") != scanned_phone.lstrip("+"):
             confirm = await _prompt_line(
-                f"⚠️ Scanned phone {scanned_phone} differs from entered {expected_phone}. "
+                f"⚠️ Logged-in phone {scanned_phone} differs from entered {expected_phone}. "
                 f"Save anyway as {res.get('tg_name')}? [Y/n]: "
             )
             if confirm.lower() in ("n", "no"):
-                print("Skipped saving this scan.")
+                print("Skipped saving this session.")
                 continue
 
-        # Preserve matched account's existing platform & UA when QR uid hits an existing slot.
+        # Preserve matched account's existing platform & UA when uid hits an existing slot.
         matched_slot = link_idx
         if matched_slot is None and res.get("tg_id") is not None:
             for i, acc in enumerate(accounts):
@@ -729,28 +963,62 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
                 exclude_account_idx=matched_slot,
             )
 
+        existing_http_proxy = (
+            accounts[matched_slot].get("proxy") if matched_slot is not None else None
+        )
+        existing_locked_direct = (
+            bool(accounts[matched_slot].get("proxy_locked_direct"))
+            if matched_slot is not None
+            else False
+        )
+        http_proxy_arg = (
+            chosen_mtproto_proxy
+            if (use_tg_proxy and not used_dedicated_tg_pool and not existing_http_proxy and not existing_locked_direct)
+            else None
+        )
+        auto_assign_http = (matched_slot is None) or (not existing_http_proxy and not existing_locked_direct)
+
         saved_idx = upsert_account_record(
             cfg,
             name=res.get("tg_name") or expected_phone or "Account",
             init_data=res.get("init_data") or "",
             link_idx=matched_slot,
-            proxy_url=chosen_proxy,
+            proxy_url=http_proxy_arg,
             user_agent=pinned_ua,
-            auto_assign_proxy=(matched_slot is None),
+            auto_assign_proxy=auto_assign_http,
             platform=target_platform if matched_slot is None else None,
             telethon_cfg={
                 "phone": scanned_phone or expected_phone or None,
                 "tg_id": res.get("tg_id"),
                 "session_str": res.get("session_str"),
-                "use_proxy": use_tg_proxy,
+                "use_proxy": bool(use_tg_proxy and chosen_mtproto_proxy),
+                "mtproto_proxy": chosen_mtproto_proxy if use_tg_proxy else None,
+                "device": res.get("device") or pinned_device,
+                "bot_peer": res.get("bot_peer"),
+                "app_id": res.get("app_id") or acc_api_id,
+                "login_method": res.get("login_method"),
+                "linked_at": res.get("linked_at"),
             },
         )
         atomic_write_json(CONFIG_FILE, cfg)
         saved_acc = cfg["accounts"][saved_idx]
+        clear_account_auth_cooldowns(
+            account_key_for_config(saved_acc),
+            cooldown_file=COOLDOWN_FILE,
+            fallback_name_key=f"name:{saved_acc.get('name', 'Account')}",
+        )
+        tg_host = (
+            extract_proxy_host_and_subnet(chosen_mtproto_proxy)[0]
+            if (use_tg_proxy and chosen_mtproto_proxy)
+            else "Direct"
+        )
+        dev_lbl = ((saved_acc.get("telethon") or {}).get("device") or {}).get("device_model", "Pinned")
         init_status = "YES" if res.get("init_data") else "NO (will retry next cycle)"
         print(
             f"✅ Connected [{saved_idx + 1}] {saved_acc.get('name')} "
-            f"({scanned_phone or expected_phone or 'No phone'}) | Fresh initData: {init_status}"
+            f"({scanned_phone or expected_phone or 'No phone'}) | "
+            f"Method: {res.get('login_method', 'qr')} | Device: {dev_lbl} | "
+            f"TG: {tg_host} | Fresh initData: {init_status}"
         )
 
     if not ask_start_at_end:
@@ -832,14 +1100,14 @@ async def run_interactive_startup(initial_config: Dict[str, Any]) -> None:
 
     accounts = cfg.get("accounts", [])
     if not accounts:
-        ans = await _prompt_line("No accounts configured yet. Add account(s) via QR now? [Y/n]: ")
+        ans = await _prompt_line("No accounts configured yet. Add account(s) via QR/OTP now? [Y/n]: ")
         want_qr = ans.lower() not in ("n", "no")
     else:
         prompt_timeout = float((cfg.get("intervals") or {}).get("startup_prompt_timeout_seconds", 10.0))
         if prompt_timeout > 0:
             secs_lbl = f"{int(prompt_timeout) if prompt_timeout.is_integer() else prompt_timeout:.1f}".rstrip("0").rstrip(".")
             ans, _ = await _prompt_line_with_timeout(
-                f"Add or connect Telegram accounts via QR? [y/N] (auto-start in {secs_lbl}s): ",
+                f"Add or recover Telegram accounts (QR / Phone OTP)? [y/N] (auto-start in {secs_lbl}s): ",
                 timeout=prompt_timeout,
                 default="n",
             )
@@ -870,9 +1138,179 @@ async def run_interactive_startup(initial_config: Dict[str, Any]) -> None:
     await run_daemon(cfg)
 
 
+def run_doctor(config: Dict[str, Any]) -> Dict[str, int]:
+    """
+    Audits runtime dependencies, proxy separation, API credentials, pinned device
+    uniqueness, SQLite/bot_peer session health, and revocation flags (zero secrets printed).
+    """
+    critical = 0
+    warnings = 0
+    ok_count = 0
+
+    print("\n🩺 MY AGE ANTI-REVOCATION DIAGNOSTICS (--doctor)")
+    print("=" * 56)
+
+    # 1. Runtime Dependencies
+    has_socks = has_telethon_proxy_backend()
+    has_ton = has_ton_wallet_support()
+    print("[Dependencies]")
+    print(f"  • telethon       : {'✅ Installed' if HAS_TELETHON else '🔴 MISSING'}")
+    print(f"  • python-socks   : {'✅ Installed' if has_socks else '🔴 MISSING (Telethon proxies disabled!)'}")
+    print(f"  • curl_cffi      : {'✅ Installed' if HAS_CURL_CFFI else '🔴 MISSING'}")
+    print(f"  • pytoniq (TON)  : {'✅ Installed' if has_ton else '⚠️ Missing (wallet linking unavailable)'}")
+    if not HAS_TELETHON or not HAS_CURL_CFFI:
+        critical += 1
+    if not has_socks:
+        warnings += 1
+
+    # 2. Credentials & API App Distribution
+    load_env_file()
+    app_pool = _parse_api_apps_env(os.getenv("TELEGRAM_API_APPS"))
+    def_api_id, def_api_hash = resolve_telethon_app_creds(config)
+    if def_api_id and def_api_id not in app_pool and def_api_hash:
+        app_pool[def_api_id] = def_api_hash
+    bot_token, chat_id = resolve_bot_creds(config)
+    accounts = config.get("accounts", [])
+    enabled = [a for a in accounts if a.get("enabled", True)]
+
+    print("\n[Credentials & App Pool]")
+    if def_api_id and def_api_hash:
+        app_ids_lbl = ", ".join(str(k) for k in sorted(app_pool.keys()))
+        print(f"  • Telegram API   : ✅ {len(app_pool)} app(s) configured (IDs: {app_ids_lbl})")
+        ok_count += 1
+    else:
+        print("  • Telegram API   : 🔴 Not configured (run --login or set TELEGRAM_API_ID/HASH in .env)")
+        critical += 1
+
+    if len(enabled) >= 4 and len(app_pool) == 1:
+        print(
+            "  • App Spreading  : ⚠️ Only 1 TELEGRAM_API_ID across "
+            f"{len(enabled)} accounts (optional tip: set TELEGRAM_API_APPS in .env)"
+        )
+        warnings += 1
+
+    print(
+        "  • Telegram Hub   : "
+        + ("✅ Bot token & chat ID ready" if (bot_token and chat_id) else "⚠️ Not configured (headless mode)")
+    )
+
+    # 3. Proxy Pools
+    http_pool = load_proxy_pool(PROXY_POOL_FILE)
+    tg_pool = load_proxy_pool(TG_PROXY_POOL_FILE)
+    print("\n[Proxy Pools]")
+    print(f"  • HTTP Pool ({PROXY_POOL_FILE})    : {len(http_pool)} loaded")
+    if tg_pool:
+        print(f"  • MTProto Pool ({TG_PROXY_POOL_FILE}): ✅ {len(tg_pool)} dedicated TG proxy/proxies loaded")
+    else:
+        print(
+            f"  • MTProto Pool ({TG_PROXY_POOL_FILE}): ℹ️ Not present (using pinned MTProto proxies / Direct / {PROXY_POOL_FILE})"
+        )
+
+    # 4. Per-Account Audit
+    print(f"\n[Accounts ({len(accounts)} total, {len(enabled)} enabled)]")
+    http_hosts: Dict[str, List[str]] = {}
+    mt_hosts: Dict[str, List[str]] = {}
+    dev_models: Dict[str, List[str]] = {}
+    uas: Dict[str, List[str]] = {}
+    legacy_sigs = {(p["device_model"], p["app_version"]) for p in _LEGACY_DESKTOP_PROFILES}
+
+    for idx, acc in enumerate(accounts, start=1):
+        name = acc.get("name", f"Account #{idx}")
+        is_enabled = acc.get("enabled", True)
+        tg = acc.get("telethon") or {}
+        has_sess = bool(tg.get("session_str"))
+        revoked = _is_account_revoked(acc)
+        mt_proxy, use_mt = resolve_account_telethon_proxy(acc)
+        http_proxy = normalize_proxy_url(acc.get("proxy"))
+        http_host = extract_proxy_host_and_subnet(http_proxy)[0] if http_proxy else "Direct"
+        mt_host = extract_proxy_host_and_subnet(mt_proxy)[0] if (use_mt and mt_proxy) else "Direct"
+
+        if is_enabled and http_host != "Direct":
+            http_hosts.setdefault(http_host, []).append(name)
+        if is_enabled and mt_host != "Direct":
+            mt_hosts.setdefault(mt_host, []).append(name)
+
+        dev = normalize_device_profile(tg.get("device"), acc.get("platform", "tdesktop"))
+        dev_model = dev["device_model"] if dev else None
+        if is_enabled and dev_model:
+            dev_models.setdefault(dev_model, []).append(name)
+        if is_enabled and acc.get("user_agent"):
+            uas.setdefault(acc["user_agent"], []).append(name)
+
+        sql_path = _resolve_sqlite_path(
+            tg_id=tg.get("tg_id"),
+            phone=tg.get("phone"),
+            session_str=tg.get("session_str"),
+            session_file=tg.get("session_file"),
+        )
+        has_sql = bool(sql_path and (os.path.exists(sql_path) or os.path.exists(f"{sql_path}.session")))
+        has_peer = bool(isinstance(tg.get("bot_peer"), dict) and tg["bot_peer"].get("access_hash"))
+        age = init_data_age_seconds(acc.get("init_data", ""))
+        ttl_lbl = (
+            "None"
+            if age is None
+            else (f"Expired ({age / 3600:.1f}h)" if age >= 86400 else f"{24.0 - age / 3600:.1f}h left")
+        )
+
+        acc_issues: List[str] = []
+        if has_sess and revoked:
+            acc_issues.append("🔴 REVOKED (re-link via --login or Hub)")
+            critical += 1
+        elif not has_sess:
+            acc_issues.append("⚠️ No Telethon session")
+            warnings += 1
+        else:
+            ok_count += 1
+
+        if has_sess and use_mt and mt_proxy and not has_socks:
+            acc_issues.append("🔴 Proxied session blocked until python-socks installed")
+            critical += 1
+        if has_sess and not dev:
+            acc_issues.append("⚠️ Unpinned device profile")
+            warnings += 1
+        elif dev and (dev["device_model"], dev["app_version"]) in legacy_sigs:
+            acc_issues.append("ℹ️ Legacy device pinned (safe while alive)")
+
+        status_tag = "Disabled" if not is_enabled else ("Revoked" if revoked else ("Active" if has_sess else "No-TG"))
+        dev_txt = f"{dev['device_model']} / {dev['app_version']}" if dev else "Unpinned"
+        print(f"  [{idx}] {name} [{status_tag}]")
+        print(f"      HTTP: {http_host} | MTProto: {mt_host} | initData: {ttl_lbl}")
+        print(
+            f"      Device: {dev_txt} | bot_peer: {'cached' if has_peer else 'pending'} | "
+            f"SQLite: {'ready' if has_sql else 'will-hydrate'}"
+        )
+        for note in acc_issues:
+            print(f"      -> {note}")
+
+    print("\n[Collision Audit]")
+    collision_found = False
+    for label, buckets in (
+        ("HTTP proxy host", http_hosts),
+        ("MTProto proxy host", mt_hosts),
+        ("Telethon device_model", dev_models),
+        ("WebApp User-Agent", uas),
+    ):
+        for val, owners in buckets.items():
+            if len(owners) > 1:
+                print(f"  ⚠️ Shared {label} '{val}': {owners}")
+                warnings += 1
+                collision_found = True
+    if not collision_found:
+        print("  ✅ Zero HTTP, MTProto, device_model, or User-Agent collisions detected.")
+
+    print(f"\nSummary: {critical} critical | {warnings} warning(s) | {ok_count} check(s) healthy")
+    print("=" * 56)
+    return {"critical": critical, "warnings": warnings, "ok": ok_count}
+
+
 def main():
     parser = argparse.ArgumentParser(description="My Age Telegram Mini App Automation Tool")
-    parser.add_argument("--login", action="store_true", help="Connect Telegram accounts interactively via QR code")
+    parser.add_argument("--login", action="store_true", help="Connect/recover Telegram accounts via QR, Phone+OTP, or StringSession")
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run anti-revocation diagnostics on dependencies, proxies, pinned devices, and sessions",
+    )
     parser.add_argument(
         "--connect-wallets",
         action="store_true",
@@ -891,7 +1329,7 @@ def main():
         try:
             should_start = asyncio.run(run_qr_onboarding())
         except KeyboardInterrupt:
-            print("\nQR onboarding interrupted.")
+            print("\nLogin wizard interrupted.")
             return
         if not should_start:
             return
@@ -906,6 +1344,12 @@ def main():
         if not config["accounts"]:
             log.error(f"Account '{args.account}' not found in configuration.")
             sys.exit(1)
+
+    if args.doctor:
+        report = run_doctor(config)
+        if report["critical"] > 0:
+            sys.exit(1)
+        return
 
     if args.connect_wallets:
         bot_token, chat_id = resolve_bot_creds(config)

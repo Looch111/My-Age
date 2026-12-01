@@ -312,6 +312,20 @@ def append_proxies_to_pool(raw_lines: str, pool_path: str = "proxies.txt") -> Tu
     return added, invalid
 
 
+def load_mtproto_proxy_pool(
+    tg_pool_path: str = "proxies_tg.txt",
+    fallback_path: str = "proxies.txt",
+) -> list[str]:
+    """
+    Loads dedicated proxies for Telegram MTProto if proxies_tg.txt exists and has
+    valid entries (e.g. residential/ISP proxies), falling back to proxies.txt.
+    """
+    tg_proxies = load_proxy_pool(tg_pool_path)
+    if tg_proxies:
+        return tg_proxies
+    return load_proxy_pool(fallback_path)
+
+
 def extract_proxy_host_and_subnet(proxy_url: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
     """
     Returns (lowercase hostname, IPv4 /24 subnet string or None) from a proxy URL.
@@ -584,6 +598,9 @@ def default_intervals() -> Dict[str, Any]:
         "step_delay_max_seconds": 12.0,
         "shared_proxy_gap_min_seconds": 1.5,
         "shared_proxy_gap_max_seconds": 3.5,
+        "init_data_refresh_seconds": 75600,
+        "mtproto_min_gap_seconds": 15.0,
+        "mtproto_max_gap_seconds": 32.0,
         "startup_prompt_timeout_seconds": 10,
         "quiet_hours_enabled": True,
         "quiet_hours_start": "00:00",
@@ -602,9 +619,9 @@ def default_config() -> Dict[str, Any]:
 
 def merge_config_defaults(cfg: Dict[str, Any]) -> bool:
     """
-    Non-destructively populates missing interval or per-account setting defaults into
-    an existing config dict without overwriting user-configured values.
-    Returns True if any keys were added.
+    Non-destructively populates missing interval/account defaults and pins any
+    legacy active Telethon sessions' MTProto proxy + device fingerprint BEFORE HTTP
+    proxy rebalancing runs, so existing Telegram auth keys never mutate unexpectedly.
     """
     changed = False
     if not isinstance(cfg.get("accounts"), list):
@@ -621,6 +638,8 @@ def merge_config_defaults(cfg: Dict[str, Any]) -> bool:
             changed = True
 
     acc_defaults = default_account_settings()
+    legacy_fn = None
+    norm_dev_fn = None
     for acc in cfg["accounts"]:
         if not isinstance(acc, dict):
             continue
@@ -631,6 +650,24 @@ def merge_config_defaults(cfg: Dict[str, Any]) -> bool:
         for sk, sv in acc_defaults.items():
             if sk not in settings:
                 settings[sk] = sv
+                changed = True
+
+        tg = acc.get("telethon")
+        if isinstance(tg, dict) and tg.get("session_str"):
+            if "mtproto_proxy" not in tg:
+                if tg.get("use_proxy") is False:
+                    tg["mtproto_proxy"] = None
+                else:
+                    tg["mtproto_proxy"] = normalize_proxy_url(acc.get("proxy"))
+                changed = True
+            if norm_dev_fn is None or legacy_fn is None:
+                from core.auth import legacy_telethon_device_kwargs, normalize_device_profile
+
+                legacy_fn = legacy_telethon_device_kwargs
+                norm_dev_fn = normalize_device_profile
+            if not norm_dev_fn(tg.get("device"), acc.get("platform", "tdesktop")):
+                seed = str(tg.get("phone") or str(tg["session_str"])[:24])
+                tg["device"] = legacy_fn(acc.get("platform", "tdesktop"), seed)
                 changed = True
 
     return changed
@@ -700,6 +737,36 @@ def set_cooldown(
     atomic_write_json(cooldown_file, data)
 
 
+def account_key_for_config(acc: Dict[str, Any]) -> str:
+    """Returns canonical cooldown key ('tg:<id>' or 'name:<name>') for an account dict."""
+    uid = extract_tg_user_id(acc.get("init_data", "")) or (acc.get("telethon") or {}).get("tg_id")
+    return f"tg:{uid}" if uid is not None else f"name:{acc.get('name', 'Account')}"
+
+
+def clear_account_auth_cooldowns(
+    account_key: str,
+    cooldown_file: str = "sessions/cooldowns.json",
+    fallback_name_key: Optional[str] = None,
+) -> None:
+    """Clears persisted telethon_revoked / auth_paused / auth_alert entries after re-auth."""
+    if not cooldown_file or not os.path.exists(cooldown_file):
+        return
+    data = load_cooldowns(cooldown_file)
+    changed = False
+    keys = [str(account_key)]
+    if fallback_name_key and str(fallback_name_key) not in keys:
+        keys.append(str(fallback_name_key))
+    for k in keys:
+        bucket = data.get(k)
+        if isinstance(bucket, dict):
+            for ak in ("telethon_revoked", "auth_paused", "auth_alert"):
+                if ak in bucket:
+                    bucket.pop(ak, None)
+                    changed = True
+    if changed:
+        atomic_write_json(cooldown_file, data)
+
+
 def upsert_account_record(
     config: Dict[str, Any],
     name: str,
@@ -744,9 +811,19 @@ def upsert_account_record(
             acc["platform"] = "tdesktop"
         if telethon_cfg:
             merged_tg = dict(acc.get("telethon") or {})
+            new_sess = telethon_cfg.get("session_str")
+            old_sess = merged_tg.get("session_str")
+            if new_sess and old_sess and new_sess != old_sess:
+                # Fresh auth_key: drop cached entities/device belonging to the replaced session
+                merged_tg.pop("bot_peer", None)
+                merged_tg.pop("device", None)
             for k, v in telethon_cfg.items():
-                if v is not None:
+                if k in ("mtproto_proxy", "use_proxy"):
                     merged_tg[k] = v
+                elif v is not None:
+                    merged_tg[k] = v
+            if merged_tg.get("use_proxy") is False:
+                merged_tg["mtproto_proxy"] = None
             acc["telethon"] = merged_tg
         if norm_proxy:
             acc["proxy"] = norm_proxy
@@ -770,7 +847,13 @@ def upsert_account_record(
     if user_agent:
         new_acc["user_agent"] = user_agent
     if telethon_cfg:
-        clean_tg = {k: v for k, v in telethon_cfg.items() if v is not None}
+        clean_tg = {
+            k: v
+            for k, v in telethon_cfg.items()
+            if (v is not None or k in ("mtproto_proxy", "use_proxy"))
+        }
+        if clean_tg.get("use_proxy") is False:
+            clean_tg["mtproto_proxy"] = None
         if clean_tg:
             new_acc["telethon"] = clean_tg
     accounts.append(new_acc)

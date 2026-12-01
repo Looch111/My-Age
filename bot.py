@@ -8,7 +8,12 @@ import time
 from typing import Any, Dict, Optional, Tuple
 from core.client import MyAgeClient, MyAgeAPIError, ProxyPacer
 from core.api import MyAgeAPI
-from core.auth import TelethonAuth, resolve_telethon_app_creds, test_proxy_connectivity
+from core.auth import (
+    TelethonAuth,
+    resolve_account_telethon_proxy,
+    resolve_telethon_app_creds,
+    test_proxy_connectivity,
+)
 from core.notifier import TelegramNotifier
 from core.logger import log
 from core.utils import (
@@ -86,15 +91,22 @@ class AccountWorker:
 
         telethon_cfg = account_config.get("telethon") or {}
         api_id, api_hash = resolve_telethon_app_creds(full_config, account_config)
+        tg_proxy, use_tg_proxy = resolve_account_telethon_proxy(account_config)
+        intervals = (full_config or {}).get("intervals") or {}
         self.telethon = TelethonAuth(
             api_id=api_id,
             api_hash=api_hash,
             session_str=telethon_cfg.get("session_str"),
             session_file=telethon_cfg.get("session_file"),
             phone=telethon_cfg.get("phone"),
-            proxy=normalized_proxy,
+            tg_id=telethon_cfg.get("tg_id"),
+            proxy=tg_proxy,
             platform=platform,
-            use_proxy=telethon_cfg.get("use_proxy", True),
+            use_proxy=use_tg_proxy,
+            device_profile=telethon_cfg.get("device"),
+            bot_peer=telethon_cfg.get("bot_peer"),
+            mtproto_min_gap_seconds=intervals.get("mtproto_min_gap_seconds", 15.0),
+            mtproto_max_gap_seconds=intervals.get("mtproto_max_gap_seconds", 32.0),
         )
 
         init_data = account_config.get("init_data", "")
@@ -186,11 +198,30 @@ class AccountWorker:
             log.debug(f"[{self.name}] Could not persist {label}: {e}")
 
     def _persist_refreshed_init_data(self, fresh_data: str) -> None:
-        """Atomically writes refreshed init_data back to config.json so it survives restarts."""
+        """Atomically writes refreshed init_data and any updated Telethon peer/session metadata."""
         self.config["init_data"] = fresh_data
         target_uid = extract_tg_user_id(fresh_data)
+        latest_peer = getattr(self.telethon, "latest_bot_peer", None)
+        latest_sess = getattr(self.telethon, "latest_session_str", None)
+        latest_ident = getattr(self.telethon, "latest_identity", None)
+
+        def _apply_refresh(acc: Dict[str, Any]) -> None:
+            acc["init_data"] = fresh_data
+            if latest_peer or latest_sess or latest_ident:
+                tg = dict(acc.get("telethon") or {})
+                if latest_peer:
+                    tg["bot_peer"] = latest_peer
+                if latest_sess:
+                    tg["session_str"] = latest_sess
+                if isinstance(latest_ident, dict):
+                    if latest_ident.get("tg_id") is not None and not tg.get("tg_id"):
+                        tg["tg_id"] = latest_ident["tg_id"]
+                    if latest_ident.get("phone") and not tg.get("phone"):
+                        tg["phone"] = latest_ident["phone"]
+                acc["telethon"] = tg
+
         self._update_config_account(
-            lambda acc: acc.__setitem__("init_data", fresh_data),
+            _apply_refresh,
             target_uid=target_uid,
             label="refreshed init_data",
         )
@@ -351,9 +382,16 @@ class AccountWorker:
         return msg, "manual_expired"
 
     async def ensure_valid_auth(self) -> bool:
-        """Ensures init_data is present and proactively refreshes before 24h expiry."""
+        """Ensures init_data is present and proactively refreshes with staggered timing before 24h expiry."""
         intervals = (self.full_config or {}).get("intervals") or {}
-        refresh_after = float(intervals.get("init_data_refresh_seconds", 72000))  # 20h default
+        base_refresh = float(intervals.get("init_data_refresh_seconds", 75600))  # 21h default
+        if base_refresh >= 72000:
+            acct_offset = float(
+                int(hashlib.sha256(self._acct_key.encode("utf-8", errors="replace")).hexdigest(), 16) % 2700
+            )
+            refresh_after = min(81900.0, base_refresh + acct_offset)
+        else:
+            refresh_after = base_refresh
         can_telethon_refresh = self.telethon.is_configured and not self._is_telethon_revoked()
 
         if self._is_auth_paused() and not can_telethon_refresh:
@@ -752,10 +790,16 @@ class AccountWorker:
                 continue
 
             await self.client.update_proxy(cand)
-            self.telethon.update_proxy(cand)
             self.config["proxy"] = cand
 
+            prior_tg_proxy = getattr(self.telethon, "_raw_proxy_url", None)
+
             def _apply_proxy(acc: Dict[str, Any]) -> None:
+                tg = acc.get("telethon")
+                if isinstance(tg, dict) and tg.get("session_str") and "mtproto_proxy" not in tg:
+                    # Freeze existing MTProto proxy BEFORE changing HTTP proxy so active
+                    # Telegram sessions never jump exit IPs on WebApp HTTP failover.
+                    tg["mtproto_proxy"] = prior_tg_proxy if tg.get("use_proxy", True) else None
                 acc["proxy"] = cand
                 acc.pop("proxy_locked_direct", None)
 
