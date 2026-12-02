@@ -95,6 +95,13 @@ class MyAgeAPI:
         """
         return await self.client.request("POST", "code", body={"code": code})
 
+    async def open_chest(self, chest_num: int) -> Dict[str, Any]:
+        """
+        POST /api/chests with {"chest": 1|2|3}
+        Opens one of the three hunt-completion reward chests (1=AGE, 2=Secret, 3=Gold).
+        """
+        return await self.client.request("POST", "chests", body={"chest": int(chest_num)})
+
     # ───────────── 6. Boss Raid Battle ─────────────
 
     async def get_boss(self) -> Dict[str, Any]:

@@ -518,10 +518,72 @@ class AccountWorker:
                 except MyAgeAPIError as e:
                     log.debug(f"[{self.name}] Mystery box note: {e}")
 
+    @staticmethod
+    def _summarize_chests(chests_data: Any) -> Tuple[int, int]:
+        if not isinstance(chests_data, dict):
+            return 0, 0
+        keys = ("age", "secret", "gold")
+        present = [k for k in keys if isinstance(chests_data.get(k), dict)]
+        opened = sum(1 for k in present if chests_data[k].get("open"))
+        return opened, len(present)
+
+    @staticmethod
+    def _format_chest_utc_date(ms_ts: Any) -> str:
+        try:
+            sec = float(ms_ts) / 1000.0
+            from datetime import datetime, timezone
+
+            return datetime.fromtimestamp(sec, tz=timezone.utc).strftime("%b %d")
+        except Exception:
+            return "soon"
+
+    async def _open_due_chests(self, chests_data: Any, stats: Dict[str, Any]) -> None:
+        if not isinstance(chests_data, dict):
+            return
+        due: List[Tuple[int, str]] = []
+        for chest_num, key in ((1, "age"), (2, "secret"), (3, "gold")):
+            entry = chests_data.get(key)
+            if isinstance(entry, dict) and not entry.get("open"):
+                due.append((chest_num, key))
+        if not due:
+            return
+
+        random.shuffle(due)
+        latest_chests = dict(chests_data)
+        for idx_c, (chest_num, key) in enumerate(due):
+            try:
+                res = await self.api.open_chest(chest_num)
+                stats["chests_opened"] += 1
+                updated = res.get("chests") if isinstance(res, dict) else None
+                if isinstance(updated, dict):
+                    latest_chests = updated
+                else:
+                    latest_chests[key] = {**dict(latest_chests.get(key) or {}), "open": True}
+
+                info_entry = latest_chests.get(key) if isinstance(latest_chests.get(key), dict) else {}
+                if chest_num == 1:
+                    amt = int(info_entry.get("amount") or (res.get("amount") if isinstance(res, dict) else 0) or 0)
+                    pct = info_entry.get("pct")
+                    pct_lbl = f" +{pct}%" if pct is not None else ""
+                    log.info(f"[{self.name}] 🎁 Opened Hunt Chest #1 (AGE{pct_lbl}) -> +{amt:,} AGE!")
+                elif chest_num == 2:
+                    dt_lbl = self._format_chest_utc_date(info_entry.get("at"))
+                    log.info(f"[{self.name}] 🔒 Opened Hunt Chest #2 (Secret Reward) -> opens {dt_lbl} UTC!")
+                else:
+                    dt_lbl = self._format_chest_utc_date(info_entry.get("at"))
+                    log.info(f"[{self.name}] 🏆 Opened Hunt Chest #3 (Gold Activity) -> starts {dt_lbl} UTC!")
+            except MyAgeAPIError as e:
+                log.warning(f"[{self.name}] Could not open hunt chest #{chest_num} ({key}): {e}")
+            if idx_c < len(due) - 1:
+                await asyncio.sleep(random.uniform(1.8, 3.8))
+
+        stats["chests"] = latest_chests
+
     async def _run_hunt(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         found = stats["hunt_found"]
         total = stats["hunt_total"]
         spots = list(session_resp.get("hunt", {}).get("spots", []))
+        chests_state = session_resp.get("chests")
         log.debug(f"[{self.name}] ⏳ Hourglass Hunt Progress: {found}/{total} codes found.")
         if spots:
             random.shuffle(spots)
@@ -533,10 +595,18 @@ class AccountWorker:
                     if code:
                         log.debug(f"[{self.name}] Found secret code '{code}' at spot '{spot}'. Redeeming...")
                         await asyncio.sleep(random.uniform(2.0, 4.5))
-                        await self.api.redeem_code(code)
+                        redeem_res = await self.api.redeem_code(code)
                         stats["codes_redeemed"] += 1
-                        stats["hunt_found"] += 1
-                        log.info(f"[{self.name}] 🎉 Hourglass code redeemed! ({stats['hunt_found']}/{total})")
+                        if isinstance(redeem_res, dict) and isinstance(redeem_res.get("hunt"), dict):
+                            hu = redeem_res["hunt"]
+                            stats["hunt_found"] = int(hu.get("found", stats["hunt_found"] + 1))
+                            stats["hunt_total"] = int(hu.get("total", stats["hunt_total"]))
+                        else:
+                            stats["hunt_found"] += 1
+                        if isinstance(redeem_res, dict) and isinstance(redeem_res.get("chests"), dict):
+                            chests_state = redeem_res["chests"]
+                            stats["chests"] = chests_state
+                        log.info(f"[{self.name}] 🎉 Hourglass code redeemed! ({stats['hunt_found']}/{stats['hunt_total']})")
                 except MyAgeAPIError as e:
                     log.debug(f"[{self.name}] Hunt spot '{spot}' error: {e}")
                 await asyncio.sleep(random.uniform(1.8, 4.0))
@@ -544,6 +614,18 @@ class AccountWorker:
             log.debug(f"[{self.name}] 🏆 All {total}/{total} secret codes have been collected!")
         else:
             log.debug(f"[{self.name}] No new hourglasses hidden right now.")
+
+        if not chests_state and stats["hunt_total"] > 0 and stats["hunt_found"] >= stats["hunt_total"] and stats["codes_redeemed"] > 0:
+            try:
+                refreshed = await self.api.get_session()
+                if isinstance(refreshed, dict) and isinstance(refreshed.get("chests"), dict):
+                    chests_state = refreshed["chests"]
+                    stats["chests"] = chests_state
+            except Exception:
+                pass
+
+        if isinstance(chests_state, dict):
+            await self._open_due_chests(chests_state, stats)
 
     async def _run_boss(self, _session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         try:
@@ -983,6 +1065,8 @@ class AccountWorker:
             "hunt_total": hunt_state.get("total", 10),
             "tasks_done": 0,
             "codes_redeemed": 0,
+            "chests_opened": 0,
+            "chests": session_resp.get("chests"),
             "achievements_claimed": 0,
             "wallet": user.get("wallet") or (self.config.get("wallet") or {}).get("address"),
             "wallet_connected": False,
@@ -1088,6 +1172,7 @@ class AccountWorker:
                 "boss_hits",
                 "tasks_done",
                 "codes_redeemed",
+                "chests_opened",
                 "achievements_claimed",
             )
         )
@@ -1114,6 +1199,8 @@ class AccountWorker:
             summary_parts.append(f"tasks:{stats['tasks_done']}")
         if stats["codes_redeemed"] > 0:
             summary_parts.append(f"codes:{stats['codes_redeemed']}")
+        if stats["chests_opened"] > 0:
+            summary_parts.append(f"chests:{stats['chests_opened']}")
         if stats.get("wallet_connected") and stats.get("wallet"):
             summary_parts.append(f"wallet:{short_wallet_address(stats['wallet'])}")
         tail = (" · " + " | ".join(summary_parts)) if summary_parts else ""

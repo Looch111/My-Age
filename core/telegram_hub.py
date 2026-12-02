@@ -60,6 +60,8 @@ _SUMMARY_PERSIST_KEYS = (
     "spins",
     "hunt_found",
     "hunt_total",
+    "chests_open_count",
+    "chests_total",
     "boss_status",
     "wallet",
     "last_error",
@@ -175,6 +177,13 @@ class TelegramHub:
             v_status = st.get("vault_status")
             if not v_status:
                 v_status = "claimed" if v_claimed_amt > 0 else "unknown"
+            chests = st.get("chests")
+            chests_open_cnt = st.get("chests_open_count")
+            chests_tot = st.get("chests_total")
+            if isinstance(chests, dict):
+                present_c = [k for k in ("age", "secret", "gold") if isinstance(chests.get(k), dict)]
+                chests_open_cnt = sum(1 for k in present_c if chests[k].get("open"))
+                chests_tot = len(present_c)
             self.account_summaries[account_name] = {
                 "final_points": res.get("final_points"),
                 "points_diff": int(st.get("points_diff") or 0),
@@ -189,6 +198,8 @@ class TelegramHub:
                 "spins": st.get("spins_count", 0),
                 "hunt_found": st.get("hunt_found", 0),
                 "hunt_total": st.get("hunt_total", 10),
+                "chests_open_count": int(chests_open_cnt or 0),
+                "chests_total": int(chests_tot or 0),
                 "boss_status": st.get("boss_status", "Standby"),
                 "wallet": st.get("wallet"),
                 "last_error": None,
@@ -226,6 +237,7 @@ class TelegramHub:
                     "spins_count": 0,
                     "hunt_found": session_resp.get("hunt", {}).get("found", 0),
                     "hunt_total": session_resp.get("hunt", {}).get("total", 10),
+                    "chests": session_resp.get("chests"),
                     "boss_status": "Live" if (session_resp.get("boss") or {}).get("status") == "live" else "Event Ended",
                     "wallet": u.get("wallet"),
                     "last_run_ts": time.time(),
@@ -479,6 +491,11 @@ class TelegramHub:
                 streak_str = f"Day {day}/7 ({'Claimed ✅' if summary.get('daily_claimed') else 'Ready'})"
                 vault_str = self._format_vault_status(summary, short=False)
                 codes_str = f"{summary.get('hunt_found', 0)}/{summary.get('hunt_total', 10)} Redeemed"
+                c_tot = int(summary.get("chests_total") or 0)
+                if c_tot > 0:
+                    c_open = int(summary.get("chests_open_count") or 0)
+                    c_badge = "✅" if c_open >= c_tot else "Ready"
+                    codes_str += f" · 🎁 {c_open}/{c_tot} Chests {c_badge}"
                 spins_str = f"{summary.get('spins', 0)} completed"
                 boss_str = html.escape(str(summary.get("boss_status", "Standby")))
             else:
