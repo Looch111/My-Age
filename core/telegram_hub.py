@@ -17,6 +17,7 @@ from core.auth import (
     normalize_device_profile,
     pick_unique_telethon_device,
     resolve_account_telethon_proxy,
+    resolve_default_telethon_platform,
     resolve_telethon_app_creds,
     test_proxy_connectivity,
 )
@@ -731,11 +732,18 @@ class TelegramHub:
         mt_host = extract_proxy_host_and_subnet(mt_proxy)[0] if (use_mt and mt_proxy) else "Direct (VPS IP)"
         http_proxy = normalize_proxy_url(acc.get("proxy"))
         http_host = extract_proxy_host_and_subnet(http_proxy)[0] if http_proxy else "Direct"
+        eff_platform = resolve_default_telethon_platform(acc)
+        plat_note = (
+            f"{acc.get('platform', 'tdesktop')} -> {eff_platform} (.env)"
+            if eff_platform != str(acc.get("platform", "tdesktop")).lower()
+            else str(acc.get("platform", "tdesktop"))
+        )
 
         lines = [
             "🔐 <b>AUTH &amp; TELEGRAM SESSION</b>",
             f"👤 {acc_name}",
             f"├ 📱 <b>Phone:</b> <code>{html.escape(str(phone))}</code>",
+            f"├ ⚙️ <b>Client Platform:</b> <code>{html.escape(plat_note)}</code>",
             f"├ 🛰 <b>Telethon Session:</b> {tg_state}",
             f"├ 🔑 <b>WebApp initData:</b> {init_txt}",
             f"├ 💻 <b>Pinned Device:</b> <code>{dev_txt}</code>",
@@ -747,6 +755,7 @@ class TelegramHub:
         else:
             lines.append("<i>TG MTProto route is locked independently so HTTP failovers never teleport your Telegram session.</i>")
 
+        toggle_target = "Android" if str(acc.get("platform", "tdesktop")).lower() != "android" else "Desktop"
         keyboard: List[List[Dict[str, str]]] = [
             [
                 {"text": "📲 Re-Link via Phone + OTP", "callback_data": "auth_start_otp"},
@@ -754,6 +763,7 @@ class TelegramHub:
             ],
             [
                 {"text": "🧩 Import StringSession", "callback_data": "auth_import_session"},
+                {"text": f"📱 Use {toggle_target}", "callback_data": "auth_toggle_platform"},
             ],
         ]
         if use_mt and mt_proxy:
@@ -1002,8 +1012,12 @@ class TelegramHub:
         await self._send_prompt(
             f"📩 <b>Verification code sent {html.escape(sent['delivery'])}</b>\n"
             f"Phone: <code>{html.escape(phone)}</code>\n\n"
-            "Reply with your OTP code (tip: spaces like <code>12 345</code> are fine).\n"
-            "<i>Your message will be deleted immediately after submit.</i>",
+            "🛑 <b>NEVER type plain digits (<code>12345</code>) or forward Telegram's message here!</b>\n"
+            "Telegram scans chat messages and blocks login if it sees the code.\n\n"
+            "✅ <b>Send it BACKWARDS starting with <code>r</code></b>\n"
+            "Example: if code is <code>89474</code>, reply: <code>r47498</code>\n"
+            "✅ Or write it in words: <code>eight nine four seven four</code>\n"
+            "<i>(Or run <code>python main.py --login</code> in server terminal.)</i>",
             reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
         )
 
@@ -1030,9 +1044,9 @@ class TelegramHub:
                     break
 
         target_platform = (
-            accounts[matched_idx].get("platform", pending.get("platform", "tdesktop"))
-            if matched_idx is not None
-            else pending.get("platform", "tdesktop")
+            pending.get("platform")
+            or (accounts[matched_idx].get("platform") if matched_idx is not None else None)
+            or "tdesktop"
         )
         from core.client import MyAgeClient
 
@@ -1075,9 +1089,11 @@ class TelegramHub:
             proxy_url=None,
             user_agent=pinned_ua,
             auto_assign_proxy=(matched_idx is None),
-            platform=target_platform if matched_idx is None else None,
+            platform=target_platform,
             telethon_cfg=telethon_cfg,
         )
+        if pinned_ua and 0 <= saved_idx < len(cfg["accounts"]):
+            cfg["accounts"][saved_idx]["user_agent"] = pinned_ua
         self.save_config(cfg)
 
         saved_acc = cfg["accounts"][saved_idx]
@@ -1336,19 +1352,20 @@ class TelegramHub:
                 return
 
             revoked = self._is_account_telethon_revoked(acc)
+            eff_platform = resolve_default_telethon_platform(acc)
             saved_phone = normalize_phone((acc.get("telethon") or {}).get("phone"))
             base_seed = saved_phone or str(idx)
             dev_seed = f"{base_seed}:{int(time.time())}" if revoked else base_seed
             pinned_device = pick_unique_telethon_device(
                 cfg,
                 seed=dev_seed,
-                platform=acc.get("platform", "tdesktop"),
+                platform=eff_platform,
                 exclude_account_idx=None if revoked else idx,
             )
             self._pending_auth = {
                 "account_idx": idx,
                 "account_name": acc.get("name", "Account"),
-                "platform": acc.get("platform", "tdesktop"),
+                "platform": eff_platform,
                 "api_id": api_id,
                 "api_hash": api_hash,
                 "mtproto_proxy": mt_proxy if use_mt else None,
@@ -1366,11 +1383,35 @@ class TelegramHub:
             await self._send_prompt(
                 "📲 <b>Re-Link Account via Phone + OTP</b>\n\n"
                 f"Account: <b>{html.escape(acc.get('name', 'Account'))}</b>\n"
+                f"Platform: <code>{html.escape(eff_platform)}</code>\n"
                 f"Device Profile: <code>{html.escape(pinned_device['device_model'])}</code>\n"
                 f"TG Route: <code>{html.escape(str(mt_lbl))}</code>\n\n"
                 "Send your phone number with country code (e.g. <code>+234...</code>) or tap below:",
                 reply_markup={"inline_keyboard": kb},
             )
+
+        elif data == "auth_toggle_platform":
+            cfg = self.load_config()
+            idx, acc = self._get_selected_account(cfg)
+            if not acc:
+                await self.answer_callback_query(cb_id, "No account selected.")
+                return
+            new_plat = "android" if str(acc.get("platform", "tdesktop")).lower() != "android" else "tdesktop"
+            from core.client import MyAgeClient
+
+            acc["platform"] = new_plat
+            acc["user_agent"] = MyAgeClient.pick_unique_agent(
+                cfg,
+                acc.get("init_data") or acc.get("name") or str(idx),
+                platform=new_plat,
+                exclude_account_idx=idx,
+            )
+            tg = acc.get("telethon")
+            if isinstance(tg, dict) and (not tg.get("session_str") or self._is_account_telethon_revoked(acc)):
+                tg.pop("device", None)
+            self.save_config(cfg)
+            await self.answer_callback_query(cb_id, f"Switched to {new_plat} (re-link to pin new device).")
+            await self.update_dashboard()
 
         elif data == "otp_use_saved_phone":
             saved_phone = self._pending_auth.get("saved_phone")
@@ -1398,19 +1439,20 @@ class TelegramHub:
                 await self.answer_callback_query(cb_id, "python-socks missing! Switch TG to Direct or install requirements.")
                 return
             revoked = self._is_account_telethon_revoked(acc)
+            eff_platform = resolve_default_telethon_platform(acc)
             saved_phone = normalize_phone((acc.get("telethon") or {}).get("phone"))
             base_seed = saved_phone or str(idx)
             dev_seed = f"{base_seed}:{int(time.time())}" if revoked else base_seed
             pinned_device = pick_unique_telethon_device(
                 cfg,
                 seed=dev_seed,
-                platform=acc.get("platform", "tdesktop"),
+                platform=eff_platform,
                 exclude_account_idx=None if revoked else idx,
             )
             self._pending_auth = {
                 "account_idx": idx,
                 "account_name": acc.get("name", "Account"),
-                "platform": acc.get("platform", "tdesktop"),
+                "platform": eff_platform,
                 "api_id": api_id,
                 "api_hash": api_hash,
                 "mtproto_proxy": mt_proxy if use_mt else None,

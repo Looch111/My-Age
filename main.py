@@ -26,6 +26,7 @@ from core.auth import (
     pick_unique_telethon_device,
     render_qr_terminal,
     resolve_account_telethon_proxy,
+    resolve_default_telethon_platform,
     resolve_telethon_app_creds,
     test_proxy_connectivity,
 )
@@ -757,9 +758,21 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
                     break
 
         target_acc_cfg = accounts[link_idx] if link_idx is not None else None
+        platform = resolve_default_telethon_platform(target_acc_cfg)
         acc_api_id, acc_api_hash = resolve_telethon_app_creds(cfg, account_cfg=target_acc_cfg)
         acc_api_id = acc_api_id or api_id
         acc_api_hash = acc_api_hash or api_hash
+
+        print(
+            "\nClient platform (should match what you chose on https://my.telegram.org):\n"
+            f"  [1] Desktop / Windows-macOS-Linux ({'default' if platform != 'android' else 'switch'})\n"
+            f"  [2] Android ({'default' if platform == 'android' else 'use if your my.telegram.org app is Android'})"
+        )
+        plat_choice = await _prompt_line(f"Platform [1/2] (default {'2' if platform == 'android' else '1'}): ")
+        if plat_choice == "2":
+            platform = "android"
+        elif plat_choice == "1":
+            platform = "tdesktop"
 
         # Routing selection for Telegram MTProto (strictly isolated from MyAge HTTP proxy)
         tg_pool = load_proxy_pool(TG_PROXY_POOL_FILE)
@@ -805,13 +818,14 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
             continue
 
         # Method choice: QR Code vs Phone+OTP vs StringSession Import
+        def_method = "2" if platform == "android" else "1"
         print(
             "\nLogin method:\n"
-            "  [1] QR Code Scan (default — scan in Telegram -> Settings -> Devices)\n"
-            "  [2] Phone + OTP Code (recommended if QR sessions get revoked quickly)\n"
+            f"  [1] QR Code Scan ({'recommended for Desktop API ID' if def_method == '1' else 'Desktop scan'})\n"
+            f"  [2] Phone + OTP Code ({'default — matches Android API ID' if def_method == '2' else 'use if QR sessions get revoked'})\n"
             "  [3] Paste existing Telethon StringSession"
         )
-        method_choice = await _prompt_line("Method [1/2/3] (default 1): ")
+        method_choice = (await _prompt_line(f"Method [1/2/3] (default {def_method}): ")) or def_method
 
         was_revoked = bool(target_acc_cfg and _is_account_revoked(target_acc_cfg))
         base_seed = expected_phone or str(link_idx if link_idx is not None else len(accounts))
@@ -942,11 +956,7 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
                     matched_slot = i
                     break
 
-        target_platform = (
-            accounts[matched_slot].get("platform", "tdesktop")
-            if matched_slot is not None
-            else platform
-        )
+        target_platform = platform
         existing_ua = accounts[matched_slot].get("user_agent") if matched_slot is not None else None
         other_uas = {
             a.get("user_agent")
@@ -986,7 +996,7 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
             proxy_url=http_proxy_arg,
             user_agent=pinned_ua,
             auto_assign_proxy=auto_assign_http,
-            platform=target_platform if matched_slot is None else None,
+            platform=target_platform,
             telethon_cfg={
                 "phone": scanned_phone or expected_phone or None,
                 "tg_id": res.get("tg_id"),
@@ -1000,6 +1010,8 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
                 "linked_at": res.get("linked_at"),
             },
         )
+        if pinned_ua and 0 <= saved_idx < len(cfg["accounts"]):
+            cfg["accounts"][saved_idx]["user_agent"] = pinned_ua
         atomic_write_json(CONFIG_FILE, cfg)
         saved_acc = cfg["accounts"][saved_idx]
         clear_account_auth_cooldowns(
@@ -1270,6 +1282,14 @@ def run_doctor(config: Dict[str, Any]) -> Dict[str, int]:
             warnings += 1
         elif dev and (dev["device_model"], dev["app_version"]) in legacy_sigs:
             acc_issues.append("ℹ️ Legacy device pinned (safe while alive)")
+
+        env_plat = (os.getenv("TELEGRAM_API_PLATFORM") or "").lower().strip()
+        if env_plat == "desktop":
+            env_plat = "tdesktop"
+        acc_plat = str(acc.get("platform", "tdesktop")).lower().strip()
+        if env_plat in ("android", "tdesktop", "ios", "macos") and acc_plat != env_plat:
+            acc_issues.append(f"⚠️ Platform mismatch: account='{acc_plat}' vs TELEGRAM_API_PLATFORM='{env_plat}'")
+            warnings += 1
 
         status_tag = "Disabled" if not is_enabled else ("Revoked" if revoked else ("Active" if has_sess else "No-TG"))
         dev_txt = f"{dev['device_model']} / {dev['app_version']}" if dev else "Unpinned"

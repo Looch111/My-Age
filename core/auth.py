@@ -126,9 +126,11 @@ _DESKTOP_PROFILES = [
 _ANDROID_PROFILES = [
     {"device_model": "Pixel 8 Pro", "system_version": "Android 14", "app_version": "11.4.2"},
     {"device_model": "Pixel 7a", "system_version": "Android 14", "app_version": "11.3.0"},
+    {"device_model": "Pixel 9", "system_version": "Android 15", "app_version": "11.4.2"},
     {"device_model": "SM-S911B", "system_version": "Android 14", "app_version": "11.4.2"},
     {"device_model": "SM-S928B", "system_version": "Android 14", "app_version": "11.3.0"},
     {"device_model": "SM-A546E", "system_version": "Android 13", "app_version": "11.2.1"},
+    {"device_model": "SM-A556E", "system_version": "Android 14", "app_version": "11.4.2"},
     {"device_model": "CPH2581", "system_version": "Android 14", "app_version": "11.4.2"},
     {"device_model": "2311DRK48G", "system_version": "Android 14", "app_version": "11.3.0"},
     {"device_model": "SM-A346M", "system_version": "Android 13", "app_version": "11.2.1"},
@@ -229,6 +231,70 @@ def pick_unique_telethon_device(
         if dev:
             used_models.add(dev["device_model"])
     return _telethon_device_kwargs(platform=platform, seed=seed, exclude_models=used_models)
+
+
+def resolve_default_telethon_platform(account_cfg: Optional[Dict[str, Any]] = None) -> str:
+    """
+    Resolves client platform for login/re-linking ('android', 'tdesktop', 'ios', 'macos'),
+    preferring TELEGRAM_API_PLATFORM from .env so device metadata matches your my.telegram.org API app.
+    """
+    load_env_file()
+    env_plat = (_clean_secret(os.getenv("TELEGRAM_API_PLATFORM")) or "").lower().strip()
+    if env_plat in ("android", "tdesktop", "ios", "macos", "desktop"):
+        return "tdesktop" if env_plat == "desktop" else env_plat
+    if isinstance(account_cfg, dict) and account_cfg.get("platform"):
+        return str(account_cfg["platform"]).lower().strip()
+    return "tdesktop"
+
+
+_WORD_DIGITS = {
+    "zero": "0",
+    "oh": "0",
+    "o": "0",
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+}
+
+
+def parse_safe_otp_code(raw_code: str) -> str:
+    """
+    Decodes OTP verification codes entered safely to avoid Telegram's anti-code-sharing blocker:
+      - Reversed digits prefixed with 'r' or 'rev:' (e.g. 'r47498' -> '89474')
+      - Word digits mixed with numbers (e.g. 'eight nine four seven four' -> '89474')
+      - Letter-padded digits (e.g. '8a9b4c7d4' -> '89474') or direct terminal digits ('89474')
+    """
+    stripped = str(raw_code or "").strip()
+    if not stripped:
+        raise ValueError("Empty verification code.")
+    low = stripped.lower()
+    if "login code:" in low or "do not give this code" in low or len(stripped) > 80:
+        raise ValueError(
+            "Do NOT paste the whole Telegram code message. Enter only your encoded OTP (e.g. r47498)."
+        )
+
+    m_rev = re.fullmatch(r"(?:rev|r)\s*[:\-]?\s*([0-9\s\-.,/]+)", stripped, re.I)
+    if m_rev:
+        rev_digits = re.sub(r"\D", "", m_rev.group(1))[::-1]
+        if 4 <= len(rev_digits) <= 8:
+            return rev_digits
+
+    tokens = [t for t in re.split(r"[\s,\-_.;:/]+", low) if t]
+    if tokens and all((t.isdigit() or t in _WORD_DIGITS) for t in tokens):
+        word_digits = "".join((t if t.isdigit() else _WORD_DIGITS[t]) for t in tokens)
+        if 4 <= len(word_digits) <= 8:
+            return word_digits
+
+    digits = re.sub(r"\D", "", stripped)
+    if 4 <= len(digits) <= 8:
+        return digits
+    raise ValueError("Could not parse a valid 4-8 digit OTP code.")
 
 
 def _parse_api_apps_env(raw_val: Optional[str]) -> Dict[int, str]:
@@ -1350,9 +1416,7 @@ class TelethonOTPLogin:
         self._check_deps()
         if not self.phone_code_hash or not self.temp_session_str:
             raise RuntimeError("Pending verification state lost. Please restart phone OTP login.")
-        clean_code = re.sub(r"[\s\-]", "", str(code or "").strip())
-        if not clean_code:
-            raise ValueError("Empty verification code.")
+        clean_code = parse_safe_otp_code(code)
 
         client = self._new_client(self.temp_session_str)
         try:
