@@ -80,6 +80,8 @@ class TelegramHub:
     STATE_FILE = "sessions/hub_state.json"
     CONFIG_FILE = "config.json"
     COOLDOWN_FILE = "sessions/cooldowns.json"
+    PROXY_POOL_FILE = "proxies.txt"
+    TG_PROXY_POOL_FILE = "proxies_tg.txt"
 
     def __init__(self, bot_token: str, allowed_chat_id: str, bot_orchestrator=None):
         self.bot_token = bot_token.strip()
@@ -95,6 +97,7 @@ class TelegramHub:
         self.user_state: Optional[str] = None
         self.temp_prompt_id: Optional[int] = None
         self._pending_auth: Dict[str, Any] = {}
+        self._proxy_pool_return_view: Optional[str] = None
         self._new_account_draft: Dict[str, Any] = {
             "platform": None,
             "route_mode": "auto",
@@ -582,10 +585,22 @@ class TelegramHub:
             keyboard.append(row2)
 
         add_label = "➕ Add / Connect Account" if not accounts else "➕ Add / Update Account"
-        keyboard.append([
-            {"text": add_label, "callback_data": "add_account"},
-            {"text": "📜 Live Logs", "callback_data": "view_logs"},
-        ])
+        if not accounts:
+            pool_n = len(
+                load_proxy_pool(self.PROXY_POOL_FILE)
+                if self.PROXY_POOL_FILE != "proxies.txt"
+                else load_proxy_pool()
+            )
+            keyboard.append([
+                {"text": add_label, "callback_data": "add_account"},
+                {"text": f"📦 Proxy Pool ({pool_n})", "callback_data": "proxy_pool_add"},
+            ])
+            keyboard.append([{"text": "📜 Live Logs", "callback_data": "view_logs"}])
+        else:
+            keyboard.append([
+                {"text": add_label, "callback_data": "add_account"},
+                {"text": "📜 Live Logs", "callback_data": "view_logs"},
+            ])
 
         pause_text = "▶️ Resume Daemon" if self.daemon_paused else "⏸️ Pause Daemon"
         keyboard.append([
@@ -818,11 +833,23 @@ class TelegramHub:
                 extra_mt.append({"enabled": a.get("enabled", True), "proxy": mp})
         dedup_cfg = {"accounts": [*view_accs, *extra_mt]}
 
-        if os.path.exists("proxies_tg.txt") and load_proxy_pool("proxies_tg.txt"):
-            picked = pick_unused_proxy(dedup_cfg, pool_path="proxies_tg.txt")
+        tg_pool_path = self.TG_PROXY_POOL_FILE
+        http_pool_path = self.PROXY_POOL_FILE
+        if os.path.exists(tg_pool_path) and load_proxy_pool(tg_pool_path):
+            picked = (
+                pick_unused_proxy(dedup_cfg, pool_path=tg_pool_path)
+                if tg_pool_path != "proxies.txt"
+                else pick_unused_proxy(dedup_cfg)
+            )
             return picked, bool(picked), True
-        if os.path.exists("proxies.txt") and load_proxy_pool("proxies.txt"):
-            picked = pick_unused_proxy(dedup_cfg, pool_path="proxies.txt")
+        if os.path.exists(http_pool_path) and (
+            load_proxy_pool(http_pool_path) if http_pool_path != "proxies.txt" else load_proxy_pool()
+        ):
+            picked = (
+                pick_unused_proxy(dedup_cfg, pool_path=http_pool_path)
+                if http_pool_path != "proxies.txt"
+                else pick_unused_proxy(dedup_cfg)
+            )
             return picked, bool(picked), False
         return None, False, False
 
@@ -831,6 +858,7 @@ class TelegramHub:
         draft = self._new_account_draft
         eff_plat = draft.get("platform") or resolve_default_telethon_platform(None)
         mt_proxy, use_mt, used_dedicated = self._resolve_new_account_tg_route(config)
+        pool = load_proxy_pool(self.PROXY_POOL_FILE) if self.PROXY_POOL_FILE != "proxies.txt" else load_proxy_pool()
         mode = draft.get("route_mode", "auto")
 
         if mode == "direct":
@@ -850,6 +878,7 @@ class TelegramHub:
         lines = [
             "➕ <b>ADD / CONNECT NEW ACCOUNT</b>",
             f"📊 Configured Accounts: <code>{len(accounts)}</code>\n",
+            f"├ 📦 <b>Proxy Pool:</b> <code>{len(pool)} loaded</code> (<code>proxies.txt</code>)",
             f"├ ⚙️ <b>Client Platform:</b> <code>{html.escape(eff_plat)}</code>",
             f"└ 🛡️ <b>TG MTProto Route:</b> <code>{html.escape(route_txt)}</code>\n",
         ]
@@ -858,8 +887,8 @@ class TelegramHub:
                 "⚠️ <i><code>python-socks</code> missing on server — toggle <b>TG Route</b> to Direct or install requirements.</i>\n"
             )
         lines.append(
-            "Choose how to connect: <b>Phone + OTP</b> or <b>StringSession</b> (auto-refreshes every 24h), "
-            "or paste a WebApp <code>initData</code>."
+            "Paste all your proxies first if needed, then connect via <b>Phone + OTP</b>, "
+            "<b>StringSession</b>, or WebApp <code>initData</code>."
         )
 
         keyboard = [
@@ -869,6 +898,7 @@ class TelegramHub:
             ],
             [
                 {"text": "🧩 Import StringSession", "callback_data": "auth_new_session"},
+                {"text": f"📦 Proxy Pool ({len(pool)})", "callback_data": "proxy_pool_add"},
             ],
             [
                 {"text": f"📱 Platform: {'Android' if eff_plat == 'android' else 'Desktop'}", "callback_data": "add_toggle_plat"},
@@ -883,12 +913,28 @@ class TelegramHub:
 
     def render_proxy_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
         _, acc = self._get_selected_account(config)
+        pool = load_proxy_pool(self.PROXY_POOL_FILE) if self.PROXY_POOL_FILE != "proxies.txt" else load_proxy_pool()
+
         if not acc:
-            return self.render_main_view(config)
+            lines = [
+                "🌐 <b>PROXY POOL MANAGEMENT</b>",
+                f"📦 <b>Proxy Pool:</b> {len(pool)} loaded (<code>proxies.txt</code>)\n",
+                "Paste all your proxies at once using any format:\n"
+                "  • <code>IP:PORT:USER:PASS</code>\n"
+                "  • <code>socks5://user:pass@host:port</code>\n"
+                "  • <code>http://user:pass@host:port</code>",
+            ]
+            keyboard = [
+                [{"text": "➕ Paste / Add Pool Proxies", "callback_data": "proxy_pool_add"}],
+                [
+                    {"text": "➕ Add Account", "callback_data": "view_add"},
+                    {"text": "◀ Back to Hub", "callback_data": "view_main"},
+                ],
+            ]
+            return "\n".join(lines), keyboard
 
         acc_name = html.escape(acc.get("name", "Account"))
         proxy = acc.get("proxy")
-        pool = load_proxy_pool()
 
         lines = [
             "🌐 <b>PROXY MANAGEMENT</b>",
@@ -1487,13 +1533,17 @@ class TelegramHub:
             )
 
         elif data == "proxy_pool_add":
+            self._proxy_pool_return_view = self.active_view if self.active_view in ("add", "proxy", "main") else "proxy"
             self.user_state = "waiting_for_proxy_pool"
             await self.answer_callback_query(cb_id)
             await self._send_prompt(
                 "📦 <b>Add Proxies to Pool (proxies.txt)</b>\n\n"
-                "Paste one or multiple proxy lines (<code>IP:PORT:USER:PASS</code> or URLs). "
-                "New accounts will auto-pick unused proxies from this pool.\n\n"
-                "<i>(Send /cancel to abort)</i>"
+                "Copy and paste all your proxy lines in one message (one per line):\n"
+                "<code>192.168.1.10:8080:user:pass</code>\n"
+                "<code>socks5://user:pass@host:port</code>\n"
+                "<code>http://user:pass@host:port</code>\n\n"
+                "<i>Your message will be deleted immediately after saving.</i>",
+                reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
             )
 
         elif data == "cancel_input":
@@ -1672,22 +1722,34 @@ class TelegramHub:
 
         # Handle Proxy Pool Batch Input
         if self.user_state == "waiting_for_proxy_pool":
-            added, invalid = append_proxies_to_pool(text)
+            added, invalid = (
+                append_proxies_to_pool(text, pool_path=self.PROXY_POOL_FILE)
+                if self.PROXY_POOL_FILE != "proxies.txt"
+                else append_proxies_to_pool(text)
+            )
             await self.delete_message(chat_id, msg_id)
             if added == 0 and invalid:
                 await self._send_prompt(
                     "❌ <b>No valid proxies found.</b>\n"
-                    "Paste lines like <code>192.168.1.10:8080:user:pass</code> or <code>socks5://...</code>\n"
-                    "<i>(Send /cancel to abort)</i>"
+                    "Paste lines like <code>192.168.1.10:8080:user:pass</code> or <code>socks5://...</code>",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
                 )
                 return
             if added > 0:
                 cfg = self.load_config()
-                if rebalance_account_proxies(cfg):
+                rebalanced = (
+                    rebalance_account_proxies(cfg, pool_path=self.PROXY_POOL_FILE)
+                    if self.PROXY_POOL_FILE != "proxies.txt"
+                    else rebalance_account_proxies(cfg)
+                )
+                if rebalanced:
                     self.save_config(cfg)
             await self._cleanup_prompt(chat_id)
             self.user_state = None
-            self.active_view = "proxy"
+            ret_view = self._proxy_pool_return_view or "proxy"
+            self._proxy_pool_return_view = None
+            self.active_view = ret_view if ret_view in ("add", "proxy", "main") else "proxy"
+            self._save_state()
             await self.update_dashboard()
             return
 
