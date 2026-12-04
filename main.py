@@ -346,6 +346,7 @@ async def run_single_round(
             try:
                 res = await worker.run_cycle()
             except Exception as e:
+                log.debug(f"[{acc_name}] Cycle exception traceback:", exc_info=True)
                 log.error(f"Error during cycle for {acc_name}: {e}")
                 res = {"success": False, "error": str(e)}
             finally:

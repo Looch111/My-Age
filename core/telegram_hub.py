@@ -25,6 +25,7 @@ from core.logger import log
 from core.utils import (
     account_key_for_config,
     append_proxies_to_pool,
+    as_dict,
     atomic_write_json,
     clear_account_auth_cooldowns,
     default_config,
@@ -216,11 +217,16 @@ class TelegramHub:
             self._save_state()
 
     def _record_session_snapshot(self, account_name: str, session_resp: Dict[str, Any]):
-        u = session_resp.get("user", {})
+        s_resp = as_dict(session_resp)
+        u = as_dict(s_resp.get("user"))
         points = u.get("points")
         if not isinstance(points, int):
             return
-        v_state = inspect_vault_state(session_resp)
+        daily = as_dict(s_resp.get("daily"))
+        hunt_raw = s_resp.get("hunt")
+        hunt = as_dict(hunt_raw)
+        boss = as_dict(s_resp.get("boss"))
+        v_state = inspect_vault_state(s_resp)
         self.record_account_result(
             account_name,
             {
@@ -228,18 +234,18 @@ class TelegramHub:
                 "final_points": points,
                 "stats": {
                     "points_diff": 0,
-                    "daily_claimed": not session_resp.get("daily", {}).get("ready", True),
-                    "streak_day": session_resp.get("daily", {}).get("day", 1),
+                    "daily_claimed": not daily.get("ready", True),
+                    "streak_day": daily.get("day") or 1,
                     "vault_claimed": 0,
                     "vault_status": v_state["status"],
                     "vault_fill_pct": v_state["fill_pct"],
                     "vault_duration_seconds": v_state["duration_seconds"],
                     "vault_full_ts": v_state["full_local_ts"],
                     "spins_count": 0,
-                    "hunt_found": session_resp.get("hunt", {}).get("found", 0),
-                    "hunt_total": session_resp.get("hunt", {}).get("total", 10),
-                    "chests": session_resp.get("chests"),
-                    "boss_status": "Live" if (session_resp.get("boss") or {}).get("status") == "live" else "Event Ended",
+                    "hunt_found": int(hunt.get("found") or 0),
+                    "hunt_total": int(hunt.get("total") or 10) if isinstance(hunt_raw, dict) else 0,
+                    "chests": s_resp.get("chests") if isinstance(s_resp.get("chests"), dict) else None,
+                    "boss_status": "Live" if boss.get("status") == "live" else "Event Ended",
                     "wallet": u.get("wallet"),
                     "last_run_ts": time.time(),
                 },
@@ -491,12 +497,17 @@ class TelegramHub:
                 day = summary.get("streak_day", 1)
                 streak_str = f"Day {day}/7 ({'Claimed ✅' if summary.get('daily_claimed') else 'Ready'})"
                 vault_str = self._format_vault_status(summary, short=False)
-                codes_str = f"{summary.get('hunt_found', 0)}/{summary.get('hunt_total', 10)} Redeemed"
+                h_tot = int(summary.get("hunt_total") or 0)
+                if h_tot > 0:
+                    codes_str = f"{summary.get('hunt_found', 0)}/{h_tot} Redeemed"
+                else:
+                    codes_str = "Event Ended"
                 c_tot = int(summary.get("chests_total") or 0)
                 if c_tot > 0:
                     c_open = int(summary.get("chests_open_count") or 0)
                     c_badge = "✅" if c_open >= c_tot else "Ready"
-                    codes_str += f" · 🎁 {c_open}/{c_tot} Chests {c_badge}"
+                    chests_part = f"🎁 {c_open}/{c_tot} Chests {c_badge}"
+                    codes_str = f"{codes_str} · {chests_part}" if h_tot > 0 else chests_part
                 spins_str = f"{summary.get('spins', 0)} completed"
                 boss_str = html.escape(str(summary.get("boss_status", "Standby")))
             else:
@@ -1735,8 +1746,8 @@ class TelegramHub:
                 user_agent=existing_ua,
             )
             try:
-                s_resp = await MyAgeAPI(test_client).get_session()
-                u = s_resp.get("user", {})
+                s_resp = as_dict(await MyAgeAPI(test_client).get_session())
+                u = as_dict(s_resp.get("user"))
                 new_name = u.get("name") or f"Account #{u.get('id', 'New')}"
 
                 saved_idx = await self._upsert_account_and_save(
