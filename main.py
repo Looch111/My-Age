@@ -725,26 +725,17 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
     while True:
         _print_accounts_status(cfg)
         entry = await _prompt_line(
-            "\nEnter 'new' (QR/OTP/Session), +phone number, account #, or 'done': "
+            "\nEnter phone number (e.g. +234...) or account # to link/recover (or 'done'): "
         )
-        low_entry = entry.lower()
-        if not entry or low_entry in ("done", "exit", "quit", "q", "start"):
+        if not entry or entry.lower() in ("done", "exit", "quit", "q", "start"):
             break
 
         accounts = cfg.get("accounts", [])
         link_idx: Optional[int] = None
         expected_phone = ""
         platform = "tdesktop"
-        shortcut_method: Optional[str] = None
 
-        if low_entry in ("new", "add", "qr", "otp", "session", "import") or (not accounts and entry == "1"):
-            if low_entry == "qr":
-                shortcut_method = "1"
-            elif low_entry == "otp":
-                shortcut_method = "2"
-            elif low_entry in ("session", "import"):
-                shortcut_method = "3"
-        elif entry.isdigit() and 1 <= int(entry) <= len(accounts):
+        if entry.isdigit() and 1 <= int(entry) <= len(accounts):
             link_idx = int(entry) - 1
             existing = accounts[link_idx]
             platform = existing.get("platform", "tdesktop")
@@ -757,7 +748,7 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
         else:
             expected_phone = normalize_phone(entry)
             if not expected_phone:
-                print("❌ Enter 'new', a valid +phone number, account #, or 'done'.")
+                print("❌ Enter a valid phone number with country code, account #, or 'done'.")
                 continue
             for idx, existing in enumerate(accounts):
                 ex_phone = normalize_phone((existing.get("telethon") or {}).get("phone"))
@@ -785,27 +776,13 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
 
         # Routing selection for Telegram MTProto (strictly isolated from MyAge HTTP proxy)
         tg_pool = load_proxy_pool(TG_PROXY_POOL_FILE)
-        general_pool = load_proxy_pool(PROXY_POOL_FILE)
-        has_saved_proxy = bool(
-            target_acc_cfg
-            and (
-                target_acc_cfg.get("proxy")
-                or (target_acc_cfg.get("telethon") or {}).get("mtproto_proxy")
-            )
-        )
-        has_any_proxy = bool(tg_pool or general_pool or has_saved_proxy)
-        def_route = "1" if has_any_proxy else "2"
         print(
             "\nTelegram MTProto routing:\n"
-            f"  [1] Sticky Proxy ({TG_PROXY_POOL_FILE if tg_pool else PROXY_POOL_FILE} / saved)"
-            + (" (default)" if def_route == "1" else " (pool empty)")
-            + "\n"
-            + "  [2] Direct Telegram connection (no MTProto proxy; keeps HTTP WebApp proxy)"
-            + (" (default)" if def_route == "2" else "")
-            + "\n"
-            + "  [3] Enter custom ISP/Residential proxy for Telegram"
+            f"  [1] Sticky Proxy ({TG_PROXY_POOL_FILE if tg_pool else PROXY_POOL_FILE} / saved) (default)\n"
+            "  [2] Direct Telegram connection (no MTProto proxy; keeps HTTP WebApp proxy)\n"
+            "  [3] Enter custom ISP/Residential proxy for Telegram"
         )
-        route_choice = (await _prompt_line(f"Routing [1/2/3] (default {def_route}): ")) or def_route
+        route_choice = await _prompt_line("Routing [1/2/3] (default 1): ")
         used_dedicated_tg_pool = bool(tg_pool)
         if route_choice == "2":
             chosen_mtproto_proxy, use_tg_proxy = None, False
@@ -841,11 +818,11 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
             continue
 
         # Method choice: QR Code vs Phone+OTP vs StringSession Import
-        def_method = shortcut_method or ("2" if platform == "android" else "1")
+        def_method = "2" if platform == "android" else "1"
         print(
             "\nLogin method:\n"
-            f"  [1] QR Code Scan ({'default' if def_method == '1' else 'Desktop scan'})\n"
-            f"  [2] Phone + OTP Code ({'default' if def_method == '2' else 'use if QR sessions get revoked'})\n"
+            f"  [1] QR Code Scan ({'recommended for Desktop API ID' if def_method == '1' else 'Desktop scan'})\n"
+            f"  [2] Phone + OTP Code ({'default — matches Android API ID' if def_method == '2' else 'use if QR sessions get revoked'})\n"
             "  [3] Paste existing Telethon StringSession"
         )
         method_choice = (await _prompt_line(f"Method [1/2/3] (default {def_method}): ")) or def_method
@@ -1134,22 +1111,11 @@ async def run_interactive_startup(initial_config: Dict[str, Any]) -> None:
     _print_startup_banner(cfg)
 
     accounts = cfg.get("accounts", [])
-    prompt_timeout = float((cfg.get("intervals") or {}).get("startup_prompt_timeout_seconds", 10.0))
     if not accounts:
-        if prompt_timeout > 0:
-            empty_timeout = float(
-                (cfg.get("intervals") or {}).get("empty_startup_prompt_timeout_seconds", max(30.0, prompt_timeout))
-            )
-            secs_lbl = f"{int(empty_timeout) if empty_timeout.is_integer() else empty_timeout:.1f}".rstrip("0").rstrip(".")
-            ans, timed_out = await _prompt_line_with_timeout(
-                f"No accounts configured yet. Add account(s) via QR/OTP now? [Y/n] (Hub auto-starts in {secs_lbl}s): ",
-                timeout=empty_timeout,
-                default="n",
-            )
-            want_qr = (not timed_out) and (ans.lower() not in ("n", "no"))
-        else:
-            want_qr = False
+        ans = await _prompt_line("No accounts configured yet. Add account(s) via QR/OTP now? [Y/n]: ")
+        want_qr = ans.lower() not in ("n", "no")
     else:
+        prompt_timeout = float((cfg.get("intervals") or {}).get("startup_prompt_timeout_seconds", 10.0))
         if prompt_timeout > 0:
             secs_lbl = f"{int(prompt_timeout) if prompt_timeout.is_integer() else prompt_timeout:.1f}".rstrip("0").rstrip(".")
             ans, _ = await _prompt_line_with_timeout(
