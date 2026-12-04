@@ -90,11 +90,16 @@ class TelegramHub:
         self._dashboard_lock = asyncio.Lock()
 
         self.dashboard_message_id: Optional[int] = None
-        self.active_view: str = "main"  # main | overview | settings | auth | logs | proxy | confirm_delete
+        self.active_view: str = "main"  # main | overview | settings | auth | add | logs | proxy | confirm_delete
         self.selected_account_idx: int = 0
         self.user_state: Optional[str] = None
         self.temp_prompt_id: Optional[int] = None
         self._pending_auth: Dict[str, Any] = {}
+        self._new_account_draft: Dict[str, Any] = {
+            "platform": None,
+            "route_mode": "auto",
+            "custom_proxy": None,
+        }
 
         self.is_running_cycle: bool = False
         self.cycle_progress: Optional[tuple[int, int]] = None
@@ -128,7 +133,7 @@ class TelegramHub:
                     data = json.load(f)
                     self.dashboard_message_id = data.get("dashboard_message_id")
                     self.active_view = data.get("active_view", "main")
-                    if self.active_view not in ("main", "overview", "settings", "auth", "logs", "proxy"):
+                    if self.active_view not in ("main", "overview", "settings", "auth", "add", "logs", "proxy"):
                         self.active_view = "main"
                     self.selected_account_idx = data.get("selected_account_idx", 0)
                     self.daemon_paused = data.get("daemon_paused", False)
@@ -472,7 +477,10 @@ class TelegramHub:
 
         if not accounts:
             lines.append("⚠️ <i>No accounts configured yet.</i>\n")
-            lines.append("Tap <b>➕ Add / Update Account</b> below and paste your <code>initData</code> string (or WebApp URL).\n")
+            lines.append(
+                "Tap <b>➕ Add / Connect Account</b> below to link your first account via "
+                "<b>Phone + OTP</b>, <b>StringSession</b>, or <b>initData</b>.\n"
+            )
         else:
             idx, acc = self._get_selected_account(config)
             acc_name = acc.get("name", f"Account #{idx + 1}")
@@ -573,8 +581,9 @@ class TelegramHub:
             row2.append({"text": "⚙️ Settings", "callback_data": "view_settings"})
             keyboard.append(row2)
 
+        add_label = "➕ Add / Connect Account" if not accounts else "➕ Add / Update Account"
         keyboard.append([
-            {"text": "➕ Add / Update Account", "callback_data": "add_account"},
+            {"text": add_label, "callback_data": "add_account"},
             {"text": "📜 Live Logs", "callback_data": "view_logs"},
         ])
 
@@ -783,6 +792,95 @@ class TelegramHub:
         ])
         return "\n".join(lines), keyboard
 
+    def _resolve_new_account_tg_route(self, config: Dict[str, Any]) -> tuple[Optional[str], bool, bool]:
+        """Returns (mtproto_proxy_url, use_proxy, used_dedicated_tg_pool) for adding a new account."""
+        draft = self._new_account_draft
+        mode = draft.get("route_mode", "auto")
+        if mode == "direct":
+            return None, False, False
+        if mode == "custom":
+            custom = normalize_proxy_url(draft.get("custom_proxy"))
+            return custom, bool(custom), True
+
+        accounts = config.get("accounts") or []
+        view_accs: List[Dict[str, Any]] = []
+        seen_http: set[str] = set()
+        extra_mt: List[Dict[str, Any]] = []
+        for a in accounts:
+            if not isinstance(a, dict):
+                continue
+            hp = normalize_proxy_url(a.get("proxy"))
+            view_accs.append({"enabled": a.get("enabled", True), "proxy": hp})
+            if hp:
+                seen_http.add(hp)
+            mp, use_mp = resolve_account_telethon_proxy(a)
+            if use_mp and mp and mp not in seen_http:
+                extra_mt.append({"enabled": a.get("enabled", True), "proxy": mp})
+        dedup_cfg = {"accounts": [*view_accs, *extra_mt]}
+
+        if os.path.exists("proxies_tg.txt") and load_proxy_pool("proxies_tg.txt"):
+            picked = pick_unused_proxy(dedup_cfg, pool_path="proxies_tg.txt")
+            return picked, bool(picked), True
+        if os.path.exists("proxies.txt") and load_proxy_pool("proxies.txt"):
+            picked = pick_unused_proxy(dedup_cfg, pool_path="proxies.txt")
+            return picked, bool(picked), False
+        return None, False, False
+
+    def render_add_account_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
+        accounts = config.get("accounts", [])
+        draft = self._new_account_draft
+        eff_plat = draft.get("platform") or resolve_default_telethon_platform(None)
+        mt_proxy, use_mt, used_dedicated = self._resolve_new_account_tg_route(config)
+        mode = draft.get("route_mode", "auto")
+
+        if mode == "direct":
+            route_txt = "🔌 Direct (VPS IP)"
+            route_btn = "TG Route: Direct"
+        elif mode == "custom" and mt_proxy:
+            route_txt = f"🛡️ Custom ({extract_proxy_host_and_subnet(mt_proxy)[0]})"
+            route_btn = "TG Route: Custom"
+        elif use_mt and mt_proxy:
+            src = "proxies_tg.txt" if used_dedicated else "proxies.txt"
+            route_txt = f"🛡️ Auto ({extract_proxy_host_and_subnet(mt_proxy)[0]} from {src})"
+            route_btn = "TG Route: Auto Pool"
+        else:
+            route_txt = "🔌 Direct (no proxy pool)"
+            route_btn = "TG Route: Auto (Direct)"
+
+        lines = [
+            "➕ <b>ADD / CONNECT NEW ACCOUNT</b>",
+            f"📊 Configured Accounts: <code>{len(accounts)}</code>\n",
+            f"├ ⚙️ <b>Client Platform:</b> <code>{html.escape(eff_plat)}</code>",
+            f"└ 🛡️ <b>TG MTProto Route:</b> <code>{html.escape(route_txt)}</code>\n",
+        ]
+        if use_mt and mt_proxy and not has_telethon_proxy_backend():
+            lines.append(
+                "⚠️ <i><code>python-socks</code> missing on server — toggle <b>TG Route</b> to Direct or install requirements.</i>\n"
+            )
+        lines.append(
+            "Choose how to connect: <b>Phone + OTP</b> or <b>StringSession</b> (auto-refreshes every 24h), "
+            "or paste a WebApp <code>initData</code>."
+        )
+
+        keyboard = [
+            [
+                {"text": "📲 Add via Phone + OTP", "callback_data": "auth_new_otp"},
+                {"text": "🔑 Paste initData", "callback_data": "auth_paste_init"},
+            ],
+            [
+                {"text": "🧩 Import StringSession", "callback_data": "auth_new_session"},
+            ],
+            [
+                {"text": f"📱 Platform: {'Android' if eff_plat == 'android' else 'Desktop'}", "callback_data": "add_toggle_plat"},
+                {"text": f"🛡️ {route_btn}", "callback_data": "add_toggle_route"},
+            ],
+            [
+                {"text": "✏️ Set Custom TG Proxy", "callback_data": "add_set_tg_proxy"},
+                {"text": "◀ Back to Hub", "callback_data": "view_main"},
+            ],
+        ]
+        return "\n".join(lines), keyboard
+
     def render_proxy_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
         _, acc = self._get_selected_account(config)
         if not acc:
@@ -889,6 +987,8 @@ class TelegramHub:
                 text, keyboard = self.render_settings_view(cfg)
             elif self.active_view == "auth":
                 text, keyboard = self.render_auth_view(cfg)
+            elif self.active_view == "add":
+                text, keyboard = self.render_add_account_view(cfg)
             elif self.active_view == "logs":
                 text, keyboard = self.render_logs_view()
             elif self.active_view == "proxy":
@@ -1081,12 +1181,23 @@ class TelegramHub:
             "linked_at": res.get("linked_at") or int(time.time()),
         }
 
+        http_proxy_arg = (
+            pending.get("mtproto_proxy")
+            if (
+                matched_idx is None
+                and pending.get("use_proxy")
+                and not pending.get("used_dedicated_tg_pool", True)
+                and pending.get("mtproto_proxy")
+            )
+            else None
+        )
+
         saved_idx = upsert_account_record(
             cfg,
             name=res.get("tg_name") or pending.get("account_name") or "Account",
             init_data=res.get("init_data") or "",
             link_idx=matched_idx,
-            proxy_url=None,
+            proxy_url=http_proxy_arg,
             user_agent=pinned_ua,
             auto_assign_proxy=(matched_idx is None),
             platform=target_platform,
@@ -1113,6 +1224,112 @@ class TelegramHub:
         self._save_state()
         await self.update_dashboard()
         return saved_idx
+
+    async def _begin_hub_telethon_onboarding(
+        self,
+        chat_id: str,
+        cb_id: str,
+        mode: str,
+        target_idx: Optional[int],
+    ) -> None:
+        """
+        Shared starter for 'otp' and 'import' flows supporting both re-linking an existing
+        account (target_idx != None) and adding a brand-new account from scratch (target_idx == None).
+        """
+        if not HAS_TELETHON:
+            await self.answer_callback_query(cb_id, "Telethon is not installed on the server.")
+            return
+
+        cfg = self.load_config()
+        accounts = cfg.get("accounts", [])
+        acc: Optional[Dict[str, Any]] = None
+        if target_idx is not None and 0 <= target_idx < len(accounts):
+            acc = accounts[target_idx]
+        else:
+            target_idx = None
+
+        api_id, api_hash = resolve_telethon_app_creds(cfg, account_cfg=acc)
+        if not api_id or not api_hash:
+            await self.answer_callback_query(cb_id, "TELEGRAM_API_ID/HASH not configured in .env.")
+            await self._send_prompt(
+                "⚠️ <b>Telegram API credentials missing.</b>\n\n"
+                "Set <code>TELEGRAM_API_ID</code> &amp; <code>TELEGRAM_API_HASH</code> in <code>.env</code> "
+                "(from <code>https://my.telegram.org</code>) to add via OTP / StringSession, "
+                "or tap <b>🔑 Paste initData</b> instead.",
+                reply_markup={"inline_keyboard": [[{"text": "🔑 Paste initData", "callback_data": "add_acc_init"}], [{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
+            )
+            return
+
+        used_dedicated_tg_pool = True
+        if acc is not None:
+            mt_proxy, use_mt = resolve_account_telethon_proxy(acc)
+            revoked = self._is_account_telethon_revoked(acc)
+            eff_platform = resolve_default_telethon_platform(acc)
+            saved_phone = normalize_phone((acc.get("telethon") or {}).get("phone"))
+            base_seed = saved_phone or str(target_idx)
+            dev_seed = f"{base_seed}:{int(time.time())}" if revoked else base_seed
+            pinned_device = pick_unique_telethon_device(
+                cfg,
+                seed=dev_seed,
+                platform=eff_platform,
+                exclude_account_idx=None if revoked else target_idx,
+            )
+            acc_label = acc.get("name", "Account")
+        else:
+            mt_proxy, use_mt, used_dedicated_tg_pool = self._resolve_new_account_tg_route(cfg)
+            draft_plat = self._new_account_draft.get("platform")
+            eff_platform = draft_plat or resolve_default_telethon_platform(None)
+            saved_phone = None
+            dev_seed = f"new:{len(accounts)}:{int(time.time())}"
+            pinned_device = pick_unique_telethon_device(cfg, seed=dev_seed, platform=eff_platform)
+            acc_label = "New Account"
+
+        if use_mt and mt_proxy and not has_telethon_proxy_backend():
+            await self.answer_callback_query(cb_id, "python-socks missing! Switch TG Route to Direct.")
+            return
+
+        self._pending_auth = {
+            "account_idx": target_idx,
+            "account_name": acc_label,
+            "platform": eff_platform,
+            "api_id": api_id,
+            "api_hash": api_hash,
+            "mtproto_proxy": mt_proxy if use_mt else None,
+            "use_proxy": bool(use_mt and mt_proxy),
+            "used_dedicated_tg_pool": used_dedicated_tg_pool,
+            "device_profile": pinned_device,
+            "saved_phone": saved_phone,
+        }
+
+        mt_lbl = extract_proxy_host_and_subnet(mt_proxy)[0] if (use_mt and mt_proxy) else "Direct (VPS IP)"
+        await self.answer_callback_query(cb_id)
+        if mode == "import":
+            self.user_state = "waiting_for_string_session"
+            await self._send_prompt(
+                "🧩 <b>Import Telethon StringSession</b>\n\n"
+                f"Target: <b>{html.escape(acc_label)}</b>\n"
+                f"Platform: <code>{html.escape(eff_platform)}</code> · TG Route: <code>{html.escape(str(mt_lbl))}</code>\n\n"
+                "Paste a valid Telethon <code>StringSession</code> below.\n"
+                "<i>Your message will be deleted immediately after verification.</i>",
+                reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
+            )
+            return
+
+        self.user_state = "waiting_for_otp_phone"
+        kb = []
+        if saved_phone:
+            kb.append([{"text": f"📲 Send Code to {saved_phone}", "callback_data": "otp_use_saved_phone"}])
+        kb.append([{"text": "❌ Cancel", "callback_data": "cancel_input"}])
+        title = "Re-Link Account via Phone + OTP" if acc is not None else "Add Account via Phone + OTP"
+        await self._send_prompt(
+            f"📲 <b>{title}</b>\n\n"
+            f"Target: <b>{html.escape(acc_label)}</b>\n"
+            f"Platform: <code>{html.escape(eff_platform)}</code>\n"
+            f"Device Profile: <code>{html.escape(pinned_device['device_model'])}</code>\n"
+            f"TG Route: <code>{html.escape(str(mt_lbl))}</code>\n\n"
+            "Send your phone number with country code (e.g. <code>+234...</code>):",
+            reply_markup={"inline_keyboard": kb},
+        )
 
     # ───────────── Polling & Callback Router ─────────────
 
@@ -1156,6 +1373,8 @@ class TelegramHub:
             "view_overview",
             "view_settings",
             "view_auth",
+            "view_add",
+            "add_account",
             "view_logs",
             "view_proxy",
             "view_confirm_delete",
@@ -1165,6 +1384,8 @@ class TelegramHub:
                 "view_overview": "overview",
                 "view_settings": "settings",
                 "view_auth": "auth",
+                "view_add": "add",
+                "add_account": "add",
                 "view_logs": "logs",
                 "view_proxy": "proxy",
                 "view_confirm_delete": "confirm_delete",
@@ -1281,7 +1502,7 @@ class TelegramHub:
             await self.answer_callback_query(cb_id, "Cancelled.")
             await self.update_dashboard()
 
-        elif data in ("add_account", "add_acc_init", "auth_paste_init"):
+        elif data in ("add_acc_init", "auth_paste_init"):
             self._reset_pending_auth()
             self.user_state = "waiting_for_init_data"
             await self.answer_callback_query(cb_id)
@@ -1291,6 +1512,28 @@ class TelegramHub:
                 "or the WebApp URL below.\n"
                 "<i>If that Telegram account already exists, its token updates in-place automatically.</i>\n\n"
                 "<i>(Send /cancel to abort)</i>",
+                reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
+            )
+
+        elif data == "add_toggle_plat":
+            cur_plat = self._new_account_draft.get("platform") or resolve_default_telethon_platform(None)
+            self._new_account_draft["platform"] = "android" if cur_plat != "android" else "tdesktop"
+            await self.answer_callback_query(cb_id, f"Platform set to {self._new_account_draft['platform']}.")
+            await self.update_dashboard()
+
+        elif data == "add_toggle_route":
+            cur_mode = self._new_account_draft.get("route_mode", "auto")
+            self._new_account_draft["route_mode"] = "direct" if cur_mode != "direct" else "auto"
+            await self.answer_callback_query(cb_id, f"TG Route: {self._new_account_draft['route_mode']}")
+            await self.update_dashboard()
+
+        elif data == "add_set_tg_proxy":
+            self._reset_pending_auth()
+            self.user_state = "waiting_for_new_tg_proxy"
+            await self.answer_callback_query(cb_id)
+            await self._send_prompt(
+                "🛡️ <b>Set TG Proxy for New Account</b>\n\n"
+                "Paste a sticky SOCKS5/HTTP proxy (<code>IP:PORT:USER:PASS</code> or URL) for Telethon.",
                 reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
             )
 
@@ -1333,62 +1576,14 @@ class TelegramHub:
                 reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
             )
 
-        elif data == "auth_start_otp":
-            if not HAS_TELETHON:
-                await self.answer_callback_query(cb_id, "Telethon is not installed on the server.")
-                return
+        elif data in ("auth_start_otp", "auth_new_otp"):
             cfg = self.load_config()
-            idx, acc = self._get_selected_account(cfg)
-            if not acc:
-                await self.answer_callback_query(cb_id, "No account selected.")
-                return
-            api_id, api_hash = resolve_telethon_app_creds(cfg, account_cfg=acc)
-            if not api_id or not api_hash:
-                await self.answer_callback_query(cb_id, "TELEGRAM_API_ID/HASH not configured in .env.")
-                return
-            mt_proxy, use_mt = resolve_account_telethon_proxy(acc)
-            if use_mt and mt_proxy and not has_telethon_proxy_backend():
-                await self.answer_callback_query(cb_id, "python-socks missing! Switch TG to Direct or install requirements.")
-                return
-
-            revoked = self._is_account_telethon_revoked(acc)
-            eff_platform = resolve_default_telethon_platform(acc)
-            saved_phone = normalize_phone((acc.get("telethon") or {}).get("phone"))
-            base_seed = saved_phone or str(idx)
-            dev_seed = f"{base_seed}:{int(time.time())}" if revoked else base_seed
-            pinned_device = pick_unique_telethon_device(
-                cfg,
-                seed=dev_seed,
-                platform=eff_platform,
-                exclude_account_idx=None if revoked else idx,
-            )
-            self._pending_auth = {
-                "account_idx": idx,
-                "account_name": acc.get("name", "Account"),
-                "platform": eff_platform,
-                "api_id": api_id,
-                "api_hash": api_hash,
-                "mtproto_proxy": mt_proxy if use_mt else None,
-                "use_proxy": bool(use_mt and mt_proxy),
-                "device_profile": pinned_device,
-                "saved_phone": saved_phone,
-            }
-            self.user_state = "waiting_for_otp_phone"
-            await self.answer_callback_query(cb_id)
-            kb = []
-            if saved_phone:
-                kb.append([{"text": f"📲 Send Code to {saved_phone}", "callback_data": "otp_use_saved_phone"}])
-            kb.append([{"text": "❌ Cancel", "callback_data": "cancel_input"}])
-            mt_lbl = extract_proxy_host_and_subnet(mt_proxy)[0] if (use_mt and mt_proxy) else "Direct (VPS IP)"
-            await self._send_prompt(
-                "📲 <b>Re-Link Account via Phone + OTP</b>\n\n"
-                f"Account: <b>{html.escape(acc.get('name', 'Account'))}</b>\n"
-                f"Platform: <code>{html.escape(eff_platform)}</code>\n"
-                f"Device Profile: <code>{html.escape(pinned_device['device_model'])}</code>\n"
-                f"TG Route: <code>{html.escape(str(mt_lbl))}</code>\n\n"
-                "Send your phone number with country code (e.g. <code>+234...</code>) or tap below:",
-                reply_markup={"inline_keyboard": kb},
-            )
+            accs = cfg.get("accounts", [])
+            if data == "auth_new_otp" or not accs:
+                await self._begin_hub_telethon_onboarding(chat_id, cb_id, mode="otp", target_idx=None)
+            else:
+                idx, _ = self._get_selected_account(cfg)
+                await self._begin_hub_telethon_onboarding(chat_id, cb_id, mode="otp", target_idx=idx)
 
         elif data == "auth_toggle_platform":
             cfg = self.load_config()
@@ -1421,53 +1616,14 @@ class TelegramHub:
             await self.answer_callback_query(cb_id, "📩 Sending OTP code...")
             await self._send_hub_otp_code(chat_id, saved_phone)
 
-        elif data == "auth_import_session":
-            if not HAS_TELETHON:
-                await self.answer_callback_query(cb_id, "Telethon is not installed on the server.")
-                return
+        elif data in ("auth_import_session", "auth_new_session"):
             cfg = self.load_config()
-            idx, acc = self._get_selected_account(cfg)
-            if not acc:
-                await self.answer_callback_query(cb_id, "No account selected.")
-                return
-            api_id, api_hash = resolve_telethon_app_creds(cfg, account_cfg=acc)
-            if not api_id or not api_hash:
-                await self.answer_callback_query(cb_id, "TELEGRAM_API_ID/HASH not configured in .env.")
-                return
-            mt_proxy, use_mt = resolve_account_telethon_proxy(acc)
-            if use_mt and mt_proxy and not has_telethon_proxy_backend():
-                await self.answer_callback_query(cb_id, "python-socks missing! Switch TG to Direct or install requirements.")
-                return
-            revoked = self._is_account_telethon_revoked(acc)
-            eff_platform = resolve_default_telethon_platform(acc)
-            saved_phone = normalize_phone((acc.get("telethon") or {}).get("phone"))
-            base_seed = saved_phone or str(idx)
-            dev_seed = f"{base_seed}:{int(time.time())}" if revoked else base_seed
-            pinned_device = pick_unique_telethon_device(
-                cfg,
-                seed=dev_seed,
-                platform=eff_platform,
-                exclude_account_idx=None if revoked else idx,
-            )
-            self._pending_auth = {
-                "account_idx": idx,
-                "account_name": acc.get("name", "Account"),
-                "platform": eff_platform,
-                "api_id": api_id,
-                "api_hash": api_hash,
-                "mtproto_proxy": mt_proxy if use_mt else None,
-                "use_proxy": bool(use_mt and mt_proxy),
-                "device_profile": pinned_device,
-            }
-            self.user_state = "waiting_for_string_session"
-            await self.answer_callback_query(cb_id)
-            await self._send_prompt(
-                "🧩 <b>Import Telethon StringSession</b>\n\n"
-                f"Account: <b>{html.escape(acc.get('name', 'Account'))}</b>\n"
-                "Paste a valid Telethon <code>StringSession</code> below.\n"
-                "<i>Your message will be deleted immediately after verification.</i>",
-                reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
-            )
+            accs = cfg.get("accounts", [])
+            if data == "auth_new_session" or not accs:
+                await self._begin_hub_telethon_onboarding(chat_id, cb_id, mode="import", target_idx=None)
+            else:
+                idx, _ = self._get_selected_account(cfg)
+                await self._begin_hub_telethon_onboarding(chat_id, cb_id, mode="import", target_idx=idx)
 
     async def handle_message(self, msg: Dict[str, Any]):
         chat_id = str((msg.get("chat") or {}).get("id", ""))
@@ -1535,8 +1691,9 @@ class TelegramHub:
             await self.update_dashboard()
             return
 
-        # Handle TG MTProto Proxy Input
-        if self.user_state == "waiting_for_tg_proxy":
+        # Handle TG MTProto Proxy Input (for existing 'auth' view or new-account 'add' view)
+        if self.user_state in ("waiting_for_tg_proxy", "waiting_for_new_tg_proxy"):
+            is_new_draft = self.user_state == "waiting_for_new_tg_proxy"
             await self.delete_message(chat_id, msg_id)
             norm_proxy = normalize_proxy_url(text)
             if not norm_proxy:
@@ -1564,17 +1721,22 @@ class TelegramHub:
                 )
                 return
 
-            cfg = self.load_config()
-            _, acc = self._get_selected_account(cfg)
-            if acc:
-                tg = dict(acc.get("telethon") or {})
-                tg["mtproto_proxy"] = norm_proxy
-                tg["use_proxy"] = True
-                acc["telethon"] = tg
-                self.save_config(cfg)
+            if is_new_draft:
+                self._new_account_draft["route_mode"] = "custom"
+                self._new_account_draft["custom_proxy"] = norm_proxy
+                self.active_view = "add"
+            else:
+                cfg = self.load_config()
+                _, acc = self._get_selected_account(cfg)
+                if acc:
+                    tg = dict(acc.get("telethon") or {})
+                    tg["mtproto_proxy"] = norm_proxy
+                    tg["use_proxy"] = True
+                    acc["telethon"] = tg
+                    self.save_config(cfg)
+                self.active_view = "auth"
             await self._cleanup_prompt(chat_id)
             self._reset_pending_auth()
-            self.active_view = "auth"
             self._save_state()
             await self.update_dashboard()
             return
