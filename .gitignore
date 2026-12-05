@@ -1,0 +1,15 @@
+# Git ignore for My Age Automation Tool
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+logs/
+sessions/
+*.session
+*.session-journal
+config.json
+.env
+proxies.txt
+proxies_tg.txt
+.venv/
+env/
