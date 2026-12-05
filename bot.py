@@ -17,6 +17,8 @@ from core.auth import (
 from core.notifier import TelegramNotifier
 from core.logger import log
 from core.utils import (
+    as_dict,
+    as_list,
     atomic_write_json,
     extract_proxy_host_and_subnet,
     extract_tg_user_id,
@@ -65,7 +67,7 @@ class AccountWorker:
         self._last_telethon_status: Optional[str] = None
 
         # Init settings
-        self.settings = account_config.get("settings", {})
+        self.settings = as_dict(account_config.get("settings"))
         self.auto_daily = self.settings.get("auto_daily", True)
         self.auto_vault = self.settings.get("auto_vault", True)
         self.auto_spin = self.settings.get("auto_spin", True)
@@ -123,10 +125,12 @@ class AccountWorker:
 
     @staticmethod
     def _format_wheel_reward(result: Dict[str, Any], fallback_state: Dict[str, Any]) -> str:
-        slice_idx = result.get("slice")
-        slices = result.get("slices") or fallback_state.get("slices", [])
+        res_d = as_dict(result)
+        fb_d = as_dict(fallback_state)
+        slice_idx = res_d.get("slice")
+        slices = as_list(res_d.get("slices") or fb_d.get("slices"))
         if isinstance(slice_idx, int) and 0 <= slice_idx < len(slices):
-            sl = slices[slice_idx]
+            sl = as_dict(slices[slice_idx])
             return f"{sl.get('amount', '')} {sl.get('kind', 'points')}".strip()
         return f"slice #{slice_idx}"
 
@@ -139,19 +143,22 @@ class AccountWorker:
         cooldown_key: Optional[str] = None,
     ) -> int:
         """Claims daily profile bonuses (Name Tag or Link-in-Bio) if eligible and not paid today."""
-        if not state or state.get("daily", 0) <= 0:
+        state_d = as_dict(state)
+        if not state_d or (state_d.get("daily") or 0) <= 0:
             return 0
-        if state.get("paidToday"):
-            log.info(f"[{self.name}] {label} already paid today (Streak: {state.get('streak', 1)}d).")
+        if state_d.get("paidToday"):
+            log.info(f"[{self.name}] {label} already paid today (Streak: {state_d.get('streak') or 1}d).")
             return 0
         if cooldown_key and is_in_cooldown(self._acct_key, cooldown_key, cooldown_file=self.cooldown_file):
             log.debug(f"[{self.name}] {label} in 20h cooldown after prior 400 response. Skipping.")
             return 0
 
         try:
-            res = await claim_fn()
-            reward = res.get("reward", state.get("daily", 0))
-            streak = res.get("streak", 1)
+            res = as_dict(await claim_fn())
+            reward = res.get("reward")
+            if reward is None:
+                reward = state_d.get("daily") or 0
+            streak = res.get("streak") or 1
             if cooldown_key:
                 set_cooldown(self._acct_key, cooldown_key, 0, cooldown_file=self.cooldown_file)
             log.info(f"[{self.name}] ✅ {label} claimed! -> +{reward:,} AGE (Streak: {streak}d)")
@@ -438,15 +445,15 @@ class AccountWorker:
         return inspect_vault_state(session_resp).get("est_amount")
 
     async def _run_daily(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
-        daily_state = session_resp.get("daily", {})
+        daily_state = as_dict(session_resp.get("daily"))
         if daily_state.get("ready"):
             log.debug(f"[{self.name}] Claiming Daily streak reward...")
             try:
-                daily_res = await self.api.claim_daily()
-                stats["daily_reward"] = daily_res.get("reward", 0)
+                daily_res = as_dict(await self.api.claim_daily())
+                stats["daily_reward"] = daily_res.get("reward") or 0
                 stats["daily_claimed"] = True
-                stats["streak_day"] = daily_res.get("day", stats["streak_day"])
-                stats["streak"] = daily_res.get("streak", stats["streak"])
+                stats["streak_day"] = daily_res.get("day") or stats["streak_day"]
+                stats["streak"] = daily_res.get("streak") or stats["streak"]
                 log.info(f"[{self.name}] ✅ Daily claimed! Day {stats['streak_day']}/7 (Streak: {stats['streak']} days) -> +{stats['daily_reward']:,} AGE")
             except MyAgeAPIError as e:
                 log.warning(f"[{self.name}] Daily check-in failed: {e}")
@@ -473,8 +480,8 @@ class AccountWorker:
             return
 
         try:
-            v_res = await self.api.claim_vault()
-            claimed_amt = v_res.get("amount", 0)
+            v_res = as_dict(await self.api.claim_vault())
+            claimed_amt = v_res.get("amount") or 0
             stats["vault_claimed"] = claimed_amt
             if claimed_amt > 0:
                 stats["vault_status"] = "claimed"
@@ -490,16 +497,16 @@ class AccountWorker:
 
     async def _run_spin_and_mystery(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         if self.auto_spin:
-            spin_state = session_resp.get("spin", {})
-            can_spin = spin_state.get("ready") or (spin_state.get("bonus", 0) > 0)
+            spin_state = as_dict(session_resp.get("spin"))
+            can_spin = bool(spin_state.get("ready") or ((spin_state.get("bonus") or 0) > 0))
             while can_spin:
                 log.debug(f"[{self.name}] 🎰 Spinning wheel of fortune...")
                 try:
-                    s_res = await self.api.spin()
+                    s_res = as_dict(await self.api.spin())
                     stats["spins_count"] += 1
                     win_desc = self._format_wheel_reward(s_res, spin_state)
                     log.info(f"[{self.name}] 🎰 Spin result: Won {win_desc}!")
-                    bonus_left = s_res.get("bonus", 0)
+                    bonus_left = s_res.get("bonus") or 0
                     can_spin = bonus_left > 0
                     await asyncio.sleep(random.uniform(2.5, 4.5))
                 except MyAgeAPIError as e:
@@ -507,11 +514,11 @@ class AccountWorker:
                     break
 
         if self.auto_mystery:
-            mystery_state = session_resp.get("mystery", {})
-            if mystery_state.get("ready") or (mystery_state.get("bonus", 0) > 0):
+            mystery_state = as_dict(session_resp.get("mystery"))
+            if mystery_state.get("ready") or ((mystery_state.get("bonus") or 0) > 0):
                 log.debug(f"[{self.name}] 🎁 Opening mystery box...")
                 try:
-                    m_res = await self.api.mystery()
+                    m_res = as_dict(await self.api.mystery())
                     win_desc = self._format_wheel_reward(m_res, mystery_state)
                     log.info(f"[{self.name}] 🎁 Mystery reward: {win_desc}")
                     await asyncio.sleep(random.uniform(2.0, 3.5))
@@ -580,9 +587,10 @@ class AccountWorker:
         stats["chests"] = latest_chests
 
     async def _run_hunt(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
+        hunt_obj = as_dict(session_resp.get("hunt"))
         found = stats["hunt_found"]
         total = stats["hunt_total"]
-        spots = list(session_resp.get("hunt", {}).get("spots", []))
+        spots = list(as_list(hunt_obj.get("spots")))
         chests_state = session_resp.get("chests")
         log.debug(f"[{self.name}] ⏳ Hourglass Hunt Progress: {found}/{total} codes found.")
         if spots:
@@ -590,35 +598,35 @@ class AccountWorker:
             log.debug(f"[{self.name}] ⏳ Found {len(spots)} active hidden hourglasses today: {spots}")
             for spot in spots:
                 try:
-                    code_res = await self.api.find_hunt_code(spot)
+                    code_res = as_dict(await self.api.find_hunt_code(spot))
                     code = code_res.get("code")
                     if code:
                         log.debug(f"[{self.name}] Found secret code '{code}' at spot '{spot}'. Redeeming...")
                         await asyncio.sleep(random.uniform(2.0, 4.5))
-                        redeem_res = await self.api.redeem_code(code)
+                        redeem_res = as_dict(await self.api.redeem_code(code))
                         stats["codes_redeemed"] += 1
-                        if isinstance(redeem_res, dict) and isinstance(redeem_res.get("hunt"), dict):
-                            hu = redeem_res["hunt"]
-                            stats["hunt_found"] = int(hu.get("found", stats["hunt_found"] + 1))
-                            stats["hunt_total"] = int(hu.get("total", stats["hunt_total"]))
+                        hu = as_dict(redeem_res.get("hunt"))
+                        if hu:
+                            stats["hunt_found"] = int(hu.get("found") if hu.get("found") is not None else (stats["hunt_found"] + 1))
+                            stats["hunt_total"] = int(hu.get("total") if hu.get("total") is not None else stats["hunt_total"])
                         else:
                             stats["hunt_found"] += 1
-                        if isinstance(redeem_res, dict) and isinstance(redeem_res.get("chests"), dict):
+                        if isinstance(redeem_res.get("chests"), dict):
                             chests_state = redeem_res["chests"]
                             stats["chests"] = chests_state
                         log.info(f"[{self.name}] 🎉 Hourglass code redeemed! ({stats['hunt_found']}/{stats['hunt_total']})")
                 except MyAgeAPIError as e:
                     log.debug(f"[{self.name}] Hunt spot '{spot}' error: {e}")
                 await asyncio.sleep(random.uniform(1.8, 4.0))
-        elif found >= total:
+        elif hunt_obj and found >= total:
             log.debug(f"[{self.name}] 🏆 All {total}/{total} secret codes have been collected!")
         else:
             log.debug(f"[{self.name}] No new hourglasses hidden right now.")
 
         if not chests_state and stats["hunt_total"] > 0 and stats["hunt_found"] >= stats["hunt_total"] and stats["codes_redeemed"] > 0:
             try:
-                refreshed = await self.api.get_session()
-                if isinstance(refreshed, dict) and isinstance(refreshed.get("chests"), dict):
+                refreshed = as_dict(await self.api.get_session())
+                if isinstance(refreshed.get("chests"), dict):
                     chests_state = refreshed["chests"]
                     stats["chests"] = chests_state
             except Exception:
@@ -629,16 +637,16 @@ class AccountWorker:
 
     async def _run_boss(self, _session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         try:
-            boss_data = await self.api.get_boss()
-            boss = boss_data.get("boss")
+            boss_data = as_dict(await self.api.get_boss())
+            boss = as_dict(boss_data.get("boss"))
             if not boss or boss.get("status") != "live":
                 stats["boss_status"] = "Event Ended"
-                title = (boss and boss.get("title")) or "Previous Boss"
+                title = boss.get("title") or "Previous Boss"
                 log.debug(f"[{self.name}] ⚔️ Boss Status: No live boss fight right now ({title}).")
             else:
                 stats["boss_status"] = "Live"
-                me_boss = boss.get("me", {})
-                charges = me_boss.get("charges", 0) + me_boss.get("bonus", 0)
+                me_boss = as_dict(boss.get("me"))
+                charges = int(me_boss.get("charges") or 0) + int(me_boss.get("bonus") or 0)
                 log.debug(f"[{self.name}] ⚔️ Boss Status: {charges} charges available (Threshold: {self.boss_min_charges})")
                 if charges >= self.boss_min_charges:
                     while charges > 0:
@@ -655,17 +663,18 @@ class AccountWorker:
     @staticmethod
     def _classify_task(task: Dict[str, Any], x_linked: bool) -> str:
         """Maps a task object to the real web UI's actionable quest state."""
-        if task.get("claimed") or task.get("done"):
+        task_d = as_dict(task)
+        if not task_d or task_d.get("claimed") or task_d.get("done"):
             return "skip"
-        if (task.get("waitLeftMs") or 0) > 0:
+        if (task_d.get("waitLeftMs") or 0) > 0:
             return "skip"
-        kind = task.get("kind")
+        kind = task_d.get("kind")
         if kind in ("upload", "kyc", "proof"):
             return "skip"
         if kind == "x_follow" and not x_linked:
             return "skip"
         if kind == "offer":
-            offer_state = (task.get("offer") or {}).get("state", "play")
+            offer_state = as_dict(task_d.get("offer")).get("state") or "play"
             return "offer" if offer_state == "play" else "skip"
         if kind == "drama":
             return "drama"
@@ -675,9 +684,9 @@ class AccountWorker:
 
     async def _run_tasks(self, session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         try:
-            tasks_data = await self.api.get_tasks()
-            tasks_list = tasks_data.get("tasks", [])
-            x_linked = bool((session_resp.get("x") or {}).get("linked"))
+            tasks_data = as_dict(await self.api.get_tasks())
+            tasks_list = [t for t in as_list(tasks_data.get("tasks")) if isinstance(t, dict)]
+            x_linked = bool(as_dict(session_resp.get("x")).get("linked"))
             actionable = []
             for task in tasks_list:
                 mode = self._classify_task(task, x_linked)
@@ -727,8 +736,8 @@ class AccountWorker:
                             else:
                                 log.debug(f"[{self.name}] Attempting task: {t_title}...")
 
-                            t_res = await self.api.claim_task(t_id)
-                            task_obj = t_res.get("task", {})
+                            t_res = as_dict(await self.api.claim_task(t_id))
+                            task_obj = as_dict(t_res.get("task"))
                             if task_obj.get("done") or t_res.get("reward") or t_res.get("ok"):
                                 stats["tasks_done"] += 1
                                 completed = True
@@ -750,8 +759,8 @@ class AccountWorker:
 
     async def _run_achievements(self, _session_resp: Dict[str, Any], stats: Dict[str, Any]) -> None:
         try:
-            ach_data = await self.api.get_achievements()
-            ach_list = ach_data.get("list", [])
+            ach_data = as_dict(await self.api.get_achievements())
+            ach_list = [a for a in as_list(ach_data.get("list")) if isinstance(a, dict)]
             ready_ach = [a for a in ach_list if (a.get("done") or a.get("ready")) and not a.get("claimed")]
             if ready_ach:
                 random.shuffle(ready_ach)
@@ -770,8 +779,8 @@ class AccountWorker:
 
     async def _run_votes(self, _session_resp: Dict[str, Any], _stats: Dict[str, Any]) -> None:
         try:
-            votes_data = await self.api.get_votes()
-            open_votes = list(votes_data.get("votes", []))
+            votes_data = as_dict(await self.api.get_votes())
+            open_votes = [v for v in as_list(votes_data.get("votes")) if isinstance(v, dict)]
             random.shuffle(open_votes)
             for v in open_votes:
                 if not v.get("voted") and v.get("status") == "open":
@@ -789,8 +798,8 @@ class AccountWorker:
 
     async def _run_profile_bonuses(self, session_resp: Dict[str, Any], _stats: Dict[str, Any]) -> None:
         if self.auto_tag:
-            tag_state = session_resp.get("tag")
-            tag_emoji = (tag_state or {}).get("emoji") or "⏳MY AGE APP"
+            tag_state = as_dict(session_resp.get("tag"))
+            tag_emoji = tag_state.get("emoji") or "⏳MY AGE APP"
             await self._claim_profile_daily_bonus(
                 label=f"Name Tag ({tag_emoji})",
                 state=tag_state,
@@ -811,18 +820,18 @@ class AccountWorker:
             await asyncio.sleep(random.uniform(1.2, 2.5))
 
         if self.auto_story:
-            story_state = session_resp.get("story") or {}
-            if not story_state.get("done") and story_state.get("reward", 0) > 0:
+            story_state = as_dict(session_resp.get("story"))
+            if not story_state.get("done") and (story_state.get("reward") or 0) > 0:
                 try:
                     await self.api.claim_story("story")
                     log.info(f"[{self.name}] 📸 Story share reward claimed!")
                 except Exception:
                     pass
-            x_state = session_resp.get("xShare") or {}
-            if x_state and not x_state.get("done") and x_state.get("reward", 0) > 0:
+            x_state = as_dict(session_resp.get("xShare"))
+            if x_state and not x_state.get("done") and (x_state.get("reward") or 0) > 0:
                 try:
-                    x_res = await self.api.claim_story("x")
-                    if x_res.get("reward", 0) > 0:
+                    x_res = as_dict(await self.api.claim_story("x"))
+                    if (x_res.get("reward") or 0) > 0:
                         log.info(f"[{self.name}] 𝕏 X share reward claimed -> +{x_res.get('reward'):,} AGE!")
                 except Exception:
                     pass
@@ -967,9 +976,9 @@ class AccountWorker:
             if session_resp is None:
                 return {"status": "error", "error": err or "Auth failed"}
 
-        existing_wallet = (session_resp.get("user") or {}).get("wallet")
+        existing_wallet = as_dict(session_resp.get("user")).get("wallet")
         if existing_wallet:
-            if not self._has_connected_wallet_cached(self.config) or not (self.config.get("wallet") or {}).get("connected"):
+            if not self._has_connected_wallet_cached(self.config) or not as_dict(self.config.get("wallet")).get("connected"):
                 self._persist_wallet_info(existing_wallet)
             log.debug(f"[{self.name}] TON Wallet already connected on server: {short_wallet_address(existing_wallet)}")
             return {"status": "already_connected", "address": existing_wallet}
@@ -987,18 +996,18 @@ class AccountWorker:
                 vault_path=self.wallet_file,
             )
             await asyncio.sleep(random.uniform(1.8, 4.0))
-            challenge = await self.api.get_wallet_payload()
-            payload = (challenge or {}).get("payload")
+            challenge = as_dict(await self.api.get_wallet_payload())
+            payload = challenge.get("payload")
             if not payload:
                 log.warning(f"[{self.name}] /api/wallet did not return a tonProof payload.")
                 return {"status": "error", "error": "Missing tonProof payload"}
 
             proof_body = build_ton_proof(wallet_entry["mnemonic"], payload)
-            conn_res = await self.api.connect_wallet(
+            conn_res = as_dict(await self.api.connect_wallet(
                 proof_body["address"],
                 proof_body["stateInit"],
                 proof_body["proof"],
-            )
+            ))
             bound_addr = conn_res.get("address") or wallet_entry["friendly_address"]
             self._persist_wallet_info(
                 bound_addr,
@@ -1033,25 +1042,28 @@ class AccountWorker:
         session_resp, err = await self._load_session_with_refresh()
         if session_resp is None:
             return {"success": False, "error": err or "Session error"}
+        if not isinstance(session_resp, dict):
+            return {"success": False, "error": "Invalid /session response"}
 
-        user = session_resp.get("user", {})
-        initial_points = user.get("points", 0)
-        gram_balance = user.get("gram", 0)
+        user = as_dict(session_resp.get("user"))
+        initial_points = int(user.get("points") or 0)
+        gram_balance = user.get("gram") or 0
         user_id = user.get("id", "Unknown")
         user_name = user.get("name", "Unknown")
 
         log.debug(f"[{self.name}] Logged in as: {user_name} (ID: {user_id}) | Balance: {initial_points:,} AGE | {gram_balance} GRAM")
 
-        daily_state = session_resp.get("daily", {})
-        hunt_state = session_resp.get("hunt", {})
+        daily_state = as_dict(session_resp.get("daily"))
+        hunt_raw = session_resp.get("hunt")
+        hunt_state = as_dict(hunt_raw)
         v_state = inspect_vault_state(session_resp)
         stats = {
             "initial_points": initial_points,
             "points_diff": 0,
             "daily_reward": 0,
             "daily_claimed": not daily_state.get("ready", True),
-            "streak_day": daily_state.get("day", 1),
-            "streak": daily_state.get("streak", 1),
+            "streak_day": daily_state.get("day") or 1,
+            "streak": daily_state.get("streak") or 1,
             "vault_claimed": 0,
             "vault_status": v_state["status"],
             "vault_fill_pct": v_state["fill_pct"],
@@ -1061,23 +1073,23 @@ class AccountWorker:
             "spins_count": 0,
             "boss_hits": 0,
             "boss_status": "Unknown",
-            "hunt_found": hunt_state.get("found", 0),
-            "hunt_total": hunt_state.get("total", 10),
+            "hunt_found": int(hunt_state.get("found") or 0),
+            "hunt_total": int(hunt_state.get("total") or 10) if isinstance(hunt_raw, dict) else 0,
             "tasks_done": 0,
             "codes_redeemed": 0,
             "chests_opened": 0,
-            "chests": session_resp.get("chests"),
+            "chests": session_resp.get("chests") if isinstance(session_resp.get("chests"), dict) else None,
             "achievements_claimed": 0,
-            "wallet": user.get("wallet") or (self.config.get("wallet") or {}).get("address"),
+            "wallet": user.get("wallet") or as_dict(self.config.get("wallet")).get("address"),
             "wallet_connected": False,
             "last_run_ts": None,
         }
 
         # 1. Welcome Bonus Check (one-time onboarding)
-        welcome = session_resp.get("welcome")
+        welcome = as_dict(session_resp.get("welcome"))
         if welcome and not welcome.get("claimed"):
             try:
-                w_resp = await self.api.claim_welcome()
+                w_resp = as_dict(await self.api.claim_welcome())
                 if w_resp.get("welcome"):
                     log.info(f"[{self.name}] 🎉 Welcome bonus claimed!")
             except Exception as e:
@@ -1120,29 +1132,29 @@ class AccountWorker:
         # 3. Time Tower Game (Optional)
         if self.auto_tower:
             try:
-                tw = await self.api.get_tower()
-                pause = tw.get("pause", {})
-                if pause.get("leftMs", 0) > 0:
-                    log.info(f"[{self.name}] 🏰 Time Tower in cooldown ({pause.get('leftMs', 0)/1000:.0f}s left). Skipping.")
+                tw = as_dict(await self.api.get_tower())
+                pause = as_dict(tw.get("pause"))
+                if (pause.get("leftMs") or 0) > 0:
+                    log.info(f"[{self.name}] 🏰 Time Tower in cooldown ({(pause.get('leftMs') or 0)/1000:.0f}s left). Skipping.")
                 else:
-                    run = tw.get("run")
+                    run = tw.get("run") if isinstance(tw.get("run"), dict) else None
                     if not run:
                         if initial_points < self.tower_stake:
                             log.info(f"[{self.name}] 🏰 Skipping Time Tower: balance ({initial_points:,} AGE) below stake ({self.tower_stake:,} AGE).")
                         else:
                             log.info(f"[{self.name}] 🏰 Starting Time Tower (Stake: {self.tower_stake:,} AGE, Mode: {self.tower_mode})...")
-                            start_res = await self.api.start_tower(mode=self.tower_mode, stake=self.tower_stake)
-                            run = start_res.get("run")
+                            start_res = as_dict(await self.api.start_tower(mode=self.tower_mode, stake=self.tower_stake))
+                            run = start_res.get("run") if isinstance(start_res.get("run"), dict) else None
 
                     max_steps = 25
                     steps = 0
                     while run and run.get("status") == "open" and steps < max_steps:
                         steps += 1
-                        current_floor = run.get("floor", 0)
+                        current_floor = run.get("floor") or 0
                         if current_floor >= self.tower_target_floor:
                             log.info(f"[{self.name}] 💰 Target floor {current_floor} reached! Cashing out winnings...")
-                            cash_res = await self.api.cash_tower(run.get("id"))
-                            payout = cash_res.get("run", {}).get("payout", 0)
+                            cash_res = as_dict(await self.api.cash_tower(run.get("id")))
+                            payout = int(as_dict(cash_res.get("run")).get("payout") or 0)
                             log.info(f"[{self.name}] ✅ Tower climb cashed out! Payout: {payout:,} AGE")
                             break
 
@@ -1150,14 +1162,14 @@ class AccountWorker:
                         chosen_slot = random.randint(0, max_slot)
                         log.info(f"[{self.name}] Climbing floor {current_floor + 1}: picking glass {chosen_slot}...")
                         await asyncio.sleep(random.uniform(1.5, 3.0))
-                        pick_res = await self.api.pick_tower(run.get("id"), current_floor, chosen_slot)
-                        run = pick_res.get("run")
+                        pick_res = as_dict(await self.api.pick_tower(run.get("id"), current_floor, chosen_slot))
+                        run = pick_res.get("run") if isinstance(pick_res.get("run"), dict) else None
 
                         if run and run.get("status") == "lost":
                             log.warning(f"[{self.name}] ❌ Glass cracked on floor {current_floor + 1}. Stake burned (-{self.tower_stake:,} AGE).")
                             break
                         elif run and run.get("status") == "top":
-                            log.info(f"[{self.name}] 🏆 Reached top of the tower! Payout: {run.get('payout', 0):,} AGE")
+                            log.info(f"[{self.name}] 🏆 Reached top of the tower! Payout: {(run.get('payout') or 0):,} AGE")
                             break
             except MyAgeAPIError as e:
                 log.warning(f"[{self.name}] Time Tower error: {e}")
@@ -1179,9 +1191,11 @@ class AccountWorker:
         current_points = initial_points
         if had_activity:
             try:
-                final_session = await self.api.get_session()
-                final_user = final_session.get("user", {})
-                current_points = final_user.get("points", initial_points)
+                final_session = as_dict(await self.api.get_session())
+                final_user = as_dict(final_session.get("user"))
+                pts = final_user.get("points")
+                if isinstance(pts, (int, float)):
+                    current_points = int(pts)
             except Exception:
                 current_points = initial_points
 

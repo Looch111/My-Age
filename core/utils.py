@@ -22,6 +22,16 @@ _PLACEHOLDER_VALUES = {
 }
 
 
+def as_dict(val: Any) -> Dict[str, Any]:
+    """Returns val if it is a dict, otherwise an empty dict (guards JSON null)."""
+    return val if isinstance(val, dict) else {}
+
+
+def as_list(val: Any) -> list[Any]:
+    """Returns val if it is a list, otherwise an empty list (guards JSON null)."""
+    return val if isinstance(val, list) else []
+
+
 def extract_init_data_from_url(raw_text: str) -> str:
     """Extracts decoded tgWebAppData from a Telegram WebApp URL, or returns raw initData."""
     text = raw_text.strip()

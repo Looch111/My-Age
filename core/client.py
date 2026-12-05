@@ -510,7 +510,13 @@ class MyAgeClient:
                         continue
 
                 try:
-                    data = resp.json()
+                    parsed = resp.json()
+                    if isinstance(parsed, dict):
+                        data = parsed
+                    elif parsed is None:
+                        data = {}
+                    else:
+                        data = {"value": parsed}
                 except Exception:
                     data = {"raw": resp.text}
 

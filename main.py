@@ -347,6 +347,7 @@ async def run_single_round(
                 res = await worker.run_cycle()
             except Exception as e:
                 log.error(f"Error during cycle for {acc_name}: {e}")
+                log.debug(f"Cycle traceback for {acc_name}:", exc_info=True)
                 res = {"success": False, "error": str(e)}
             finally:
                 await worker.close()
@@ -1056,7 +1057,7 @@ async def run_connect_wallets(
     skipped_cached = 0
     pending_accounts: List[Dict[str, Any]] = []
     for acc in enabled_accounts:
-        if not acc.get("settings", {}).get("auto_wallet", True):
+        if not (acc.get("settings") or {}).get("auto_wallet", True):
             continue
         if only_pending and _has_connected_wallet(acc):
             skipped_cached += 1
@@ -1136,7 +1137,7 @@ async def run_interactive_startup(initial_config: Dict[str, Any]) -> None:
     cached_count = sum(1 for a in enabled if _has_connected_wallet(a))
     pending = [
         a for a in enabled
-        if a.get("settings", {}).get("auto_wallet", True) and not _has_connected_wallet(a)
+        if (a.get("settings") or {}).get("auto_wallet", True) and not _has_connected_wallet(a)
     ]
     if pending:
         log.info(f"💎 Linking TON wallets for {len(pending)} unconnected account(s) ({cached_count} already linked, skipped)...")

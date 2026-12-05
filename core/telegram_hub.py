@@ -25,6 +25,7 @@ from core.logger import log
 from core.utils import (
     account_key_for_config,
     append_proxies_to_pool,
+    as_dict,
     atomic_write_json,
     clear_account_auth_cooldowns,
     default_config,
@@ -172,8 +173,9 @@ class TelegramHub:
         atomic_write_json(self.CONFIG_FILE, cfg)
 
     def record_account_result(self, account_name: str, res: Dict[str, Any], save: bool = True):
-        if res.get("success"):
-            st = res.get("stats", {})
+        res_d = as_dict(res)
+        if res_d.get("success"):
+            st = as_dict(res_d.get("stats"))
             v_claimed_amt = int(st.get("vault_claimed") or 0)
             v_status = st.get("vault_status")
             if not v_status:
@@ -186,29 +188,29 @@ class TelegramHub:
                 chests_open_cnt = sum(1 for k in present_c if chests[k].get("open"))
                 chests_tot = len(present_c)
             self.account_summaries[account_name] = {
-                "final_points": res.get("final_points"),
+                "final_points": res_d.get("final_points"),
                 "points_diff": int(st.get("points_diff") or 0),
-                "daily_claimed": bool(st.get("daily_claimed") or st.get("daily_reward", 0) > 0),
-                "streak_day": st.get("streak_day", 1),
+                "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
+                "streak_day": st.get("streak_day") or 1,
                 "vault_claimed": v_claimed_amt > 0,
                 "vault_claimed_amt": v_claimed_amt,
                 "vault_status": v_status,
                 "vault_fill_pct": st.get("vault_fill_pct"),
                 "vault_full_ts": st.get("vault_full_ts"),
                 "vault_duration_secs": st.get("vault_duration_seconds"),
-                "spins": st.get("spins_count", 0),
-                "hunt_found": st.get("hunt_found", 0),
-                "hunt_total": st.get("hunt_total", 10),
+                "spins": st.get("spins_count") or 0,
+                "hunt_found": st.get("hunt_found") or 0,
+                "hunt_total": st.get("hunt_total") if st.get("hunt_total") is not None else 10,
                 "chests_open_count": int(chests_open_cnt or 0),
                 "chests_total": int(chests_tot or 0),
-                "boss_status": st.get("boss_status", "Standby"),
+                "boss_status": st.get("boss_status") or "Standby",
                 "wallet": st.get("wallet"),
                 "last_error": None,
                 "last_run_ts": st.get("last_run_ts") or time.time(),
             }
         else:
             prev = dict(self.account_summaries.get(account_name) or {})
-            err = str(res.get("error") or "Cycle failed").strip()
+            err = str(res_d.get("error") or "Cycle failed").strip()
             prev["last_error"] = err[:140] + ("..." if len(err) > 140 else "")
             prev["last_run_ts"] = time.time()
             self.account_summaries[account_name] = prev
@@ -216,11 +218,16 @@ class TelegramHub:
             self._save_state()
 
     def _record_session_snapshot(self, account_name: str, session_resp: Dict[str, Any]):
-        u = session_resp.get("user", {})
+        sess = as_dict(session_resp)
+        u = as_dict(sess.get("user"))
         points = u.get("points")
         if not isinstance(points, int):
             return
-        v_state = inspect_vault_state(session_resp)
+        daily = as_dict(sess.get("daily"))
+        hunt_raw = sess.get("hunt")
+        hunt = as_dict(hunt_raw)
+        boss = as_dict(sess.get("boss"))
+        v_state = inspect_vault_state(sess)
         self.record_account_result(
             account_name,
             {
@@ -228,18 +235,18 @@ class TelegramHub:
                 "final_points": points,
                 "stats": {
                     "points_diff": 0,
-                    "daily_claimed": not session_resp.get("daily", {}).get("ready", True),
-                    "streak_day": session_resp.get("daily", {}).get("day", 1),
+                    "daily_claimed": not daily.get("ready", True),
+                    "streak_day": daily.get("day") or 1,
                     "vault_claimed": 0,
                     "vault_status": v_state["status"],
                     "vault_fill_pct": v_state["fill_pct"],
                     "vault_duration_seconds": v_state["duration_seconds"],
                     "vault_full_ts": v_state["full_local_ts"],
                     "spins_count": 0,
-                    "hunt_found": session_resp.get("hunt", {}).get("found", 0),
-                    "hunt_total": session_resp.get("hunt", {}).get("total", 10),
-                    "chests": session_resp.get("chests"),
-                    "boss_status": "Live" if (session_resp.get("boss") or {}).get("status") == "live" else "Event Ended",
+                    "hunt_found": int(hunt.get("found") or 0),
+                    "hunt_total": int(hunt.get("total") or 10) if isinstance(hunt_raw, dict) else 0,
+                    "chests": sess.get("chests") if isinstance(sess.get("chests"), dict) else None,
+                    "boss_status": "Live" if boss.get("status") == "live" else "Event Ended",
                     "wallet": u.get("wallet"),
                     "last_run_ts": time.time(),
                 },
@@ -491,12 +498,14 @@ class TelegramHub:
                 day = summary.get("streak_day", 1)
                 streak_str = f"Day {day}/7 ({'Claimed ✅' if summary.get('daily_claimed') else 'Ready'})"
                 vault_str = self._format_vault_status(summary, short=False)
-                codes_str = f"{summary.get('hunt_found', 0)}/{summary.get('hunt_total', 10)} Redeemed"
+                h_tot = int(summary.get("hunt_total") if summary.get("hunt_total") is not None else 10)
+                codes_str = f"{summary.get('hunt_found', 0)}/{h_tot} Redeemed" if h_tot > 0 else "Event Ended"
                 c_tot = int(summary.get("chests_total") or 0)
                 if c_tot > 0:
                     c_open = int(summary.get("chests_open_count") or 0)
                     c_badge = "✅" if c_open >= c_tot else "Ready"
-                    codes_str += f" · 🎁 {c_open}/{c_tot} Chests {c_badge}"
+                    chests_part = f"🎁 {c_open}/{c_tot} Chests {c_badge}"
+                    codes_str = f"{codes_str} · {chests_part}" if h_tot > 0 else chests_part
                 spins_str = f"{summary.get('spins', 0)} completed"
                 boss_str = html.escape(str(summary.get("boss_status", "Standby")))
             else:
@@ -642,7 +651,7 @@ class TelegramHub:
             return self.render_main_view(config)
 
         acc_name = html.escape(acc.get("name", "Account"))
-        s = acc.get("settings", {})
+        s = as_dict(acc.get("settings"))
 
         lines = [
             "⚙️ <b>AUTOMATION SETTINGS</b>",
@@ -1736,7 +1745,7 @@ class TelegramHub:
             )
             try:
                 s_resp = await MyAgeAPI(test_client).get_session()
-                u = s_resp.get("user", {})
+                u = as_dict(as_dict(s_resp).get("user"))
                 new_name = u.get("name") or f"Account #{u.get('id', 'New')}"
 
                 saved_idx = await self._upsert_account_and_save(
