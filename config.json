@@ -1,0 +1,348 @@
+{
+  "accounts": [
+    {
+      "name": "Crypto Dark.\u23f3MY AGE APP",
+      "enabled": true,
+      "init_data": "query_id=AAE9IP9BAwAAAD0g_0Fcqfx1&user=%7B%22id%22%3A7549689917%2C%22first_name%22%3A%22Crypto%20Dark.%E2%8F%B3MY%20AGE%20APP%22%2C%22last_name%22%3A%22%22%2C%22username%22%3A%22Crypto_dark_24%22%2C%22language_code%22%3A%22en%22%2C%22allows_write_to_pm%22%3Atrue%2C%22photo_url%22%3A%22https%3A%5C%2F%5C%2Ft.me%5C%2Fi%5C%2Fuserpic%5C%2F320%5C%2FqKjHBIcBYp8R98jKksdTj37ynT7Bpy2DSjjOP2mEWItX1BB41kk2PNF-uUJNlCmo.svg%22%7D&auth_date=1796234523&signature=Gsb5ac50dPxY6IDQC0PaVmuuMUWwE40_YEzH0aaA1MEnkyx8mGe5XHIIDAU7oCY64EuD6ZPLp9OT7tXIzBbiCA&hash=27514f7a0852356838c8b5724cd9e0b320e95c04582356d70cd16b30def62a35",
+      "platform": "tdesktop",
+      "proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@45.38.107.97:6014",
+      "settings": {
+        "auto_daily": true,
+        "auto_vault": true,
+        "auto_spin": true,
+        "auto_mystery": true,
+        "auto_hunt_codes": true,
+        "auto_boss": true,
+        "auto_tasks": true,
+        "auto_achievements": true,
+        "auto_votes": true,
+        "auto_story": true,
+        "auto_tag": true,
+        "auto_bio": true,
+        "auto_join_channels": true,
+        "boss_min_charges": 10,
+        "auto_tower": false,
+        "tower_stake": 1000,
+        "tower_target_floor": 1,
+        "tower_mode": "normal",
+        "auto_wallet": true
+      },
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.182 Safari/537.36",
+      "telethon": {
+        "phone": "+2348142124097",
+        "tg_id": 7549689917,
+        "session_str": "1BJWap1sBu2frbf0bWGAg7CtoXFaR8bqwMXWN_zKNU2mISw2Dz4RQFwbfmC0GEtz4BiY1Z3Rni_p2quhEQnutvychAmHNCDaVPcJ0RGU64agfSXqFeH331H3-irBWcjCLSnhZhWPNtODte7uOUZ2a6YIGFBmeVV_OiVMMHLpUf79Y2RMUPMOKgVwBmkxgDE7GJh_-nS0pQfVMXnf3P7vh9V-TLe2VgO6if4BVFP7XTvP63VdPWWB7fP1U6d1yf0Cczn0Vy23eOJzG5vXb046F6oRGgn6L2qCYM2trgtKiDIyVpNIhiQA0goOs29eUpHdvnZpS4URTV0yLtED3B7v_oKKfMvjV-Tw=",
+        "use_proxy": true,
+        "mtproto_proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@45.38.107.97:6014",
+        "device": {
+          "device_model": "PC 64bit",
+          "system_version": "Windows 11",
+          "app_version": "5.4.1 x64",
+          "lang_code": "en",
+          "system_lang_code": "en"
+        },
+        "bot_peer": {
+          "id": 9269075166,
+          "access_hash": 4483810837242769089
+        }
+      },
+      "wallet": {
+        "address": "UQDKXXb2bY7EpoKU6uayyHwopJHE17NTISUAwrwioDI3FNwz",
+        "connected": true,
+        "version": "v4r2"
+      }
+    },
+    {
+      "name": "Crypto $X\ud83d\udc3e\ud83d\ude33 <3\u23f3MY AGE APP Dark\ud83e\uddb4\ud83d\udc30 \ud83d\udc08\u200d\u2b1b \ud83c\udf31SEED $X \u2764\ufe0f",
+      "enabled": true,
+      "init_data": "query_id=AAHkaDcqAwAAAORoNyqbWuTV&user=%7B%22id%22%3A7150725348%2C%22first_name%22%3A%22Crypto%20%24X%F0%9F%90%BE%F0%9F%98%B3%20%3C3%E2%8F%B3MY%20AGE%20APP%22%2C%22last_name%22%3A%22Dark%F0%9F%A6%B4%F0%9F%90%B0%20%F0%9F%90%88%E2%80%8D%E2%AC%9B%20%F0%9F%8C%B1SEED%20%24X%20%E2%9D%A4%EF%B8%8F%22%2C%22username%22%3A%22Cryptodark11%22%2C%22language_code%22%3A%22en%22%2C%22allows_write_to_pm%22%3Atrue%2C%22photo_url%22%3A%22https%3A%5C%2F%5C%2Ft.me%5C%2Fi%5C%2Fuserpic%5C%2F320%5C%2FPfSGqJmzMElVscJUkG75h-h_NVp6bTFjdoFFgk8iP5do7eL4GCwKROQ46C1SJZNX.svg%22%7D&auth_date=1796275081&signature=FT_Gl0u8K7k-EB9B1WUx6FusQbqMcDwNiJyARNDq0FRUN-lwsnUWT6C2m8CkvCMjudzCExaFQCZag03U8RS7Dg&hash=f0f161436c0e5895c6be31ff03ea7812aaff0f5a979d0ca724e9e4655a67a77b",
+      "platform": "tdesktop",
+      "proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@64.137.10.153:5803",
+      "settings": {
+        "auto_daily": true,
+        "auto_vault": true,
+        "auto_spin": true,
+        "auto_mystery": true,
+        "auto_hunt_codes": true,
+        "auto_boss": true,
+        "auto_tasks": true,
+        "auto_achievements": true,
+        "auto_votes": true,
+        "auto_story": true,
+        "auto_tag": true,
+        "auto_bio": true,
+        "auto_join_channels": true,
+        "boss_min_charges": 10,
+        "auto_tower": false,
+        "tower_stake": 1000,
+        "tower_target_floor": 1,
+        "tower_mode": "normal",
+        "auto_wallet": true
+      },
+      "user_agent": "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.91 Safari/537.36",
+      "telethon": {
+        "phone": "+2349114166246",
+        "tg_id": 7150725348,
+        "session_str": "1BJWap1sBu3jBxml4srjjmSJ4HGk2Hh63uwfwalVdpYCgnAUQro5OXhp_kMqwXaS1tXAJeDybq-B7wUCkE_GBFkbKcS1VG5olRYGBb5GzCCUN1YCagCRqLWvjvBpger9Bzp3wlOSJfLr46nsEK9aZzD8Sg5oCT_xAr2EYRF23blnWGCIfyCcF9vtUIoXHVRJ90wLA4nFVCAUxE2-yK6c2akmmHDZ8wj5NJM1RFH-jyUlapT5uS3yDbCvUtxyFv-XKfZxqGIU2jM-s8DOetwFN9jqcYbO6n4qkrU4KgZ6fxGbFnTRyckMeDFmd_ua5WJKDd4bCnPy6Zi5Pf0U-h8dhSVzwKUuHcNY=",
+        "use_proxy": true,
+        "mtproto_proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@64.137.10.153:5803",
+        "device": {
+          "device_model": "Workstation X570",
+          "system_version": "Ubuntu 24.04",
+          "app_version": "5.7.2 x64",
+          "lang_code": "en",
+          "system_lang_code": "en-US"
+        },
+        "bot_peer": {
+          "id": 9269075166,
+          "access_hash": -6571666909865708517
+        },
+        "app_id": 34415830,
+        "login_method": "otp",
+        "linked_at": 1796175617
+      },
+      "wallet": {
+        "address": "UQBVg-GcWvlXjQDm8nb_c0bePhWZH7bOY4NAKzm__GnhWHjZ",
+        "connected": true,
+        "version": "v4r2",
+        "raw_address": "0:5583e19c5af9578d00e6f276ff7346de3e15991fb6ce6383402b39bffc69e158"
+      }
+    },
+    {
+      "name": "VICTOR \ud83d\udc38 \u23f3MY AGE APP",
+      "enabled": true,
+      "init_data": "query_id=AAESqI5pAAAAABKojmkb-z9A&user=%7B%22id%22%3A1770956818%2C%22first_name%22%3A%22VICTOR%20%F0%9F%90%B8%20%E2%8F%B3MY%20AGE%20APP%22%2C%22last_name%22%3A%22%22%2C%22username%22%3A%22OSHIOS25%22%2C%22language_code%22%3A%22en%22%2C%22allows_write_to_pm%22%3Atrue%2C%22photo_url%22%3A%22https%3A%5C%2F%5C%2Ft.me%5C%2Fi%5C%2Fuserpic%5C%2F320%5C%2FOFLFgrT7IMO94QVddpH_laW07UdT-v6cpp0PjS2BDUM.svg%22%7D&auth_date=1796234479&signature=VqPzcVlyhSLej65RvAtrlp8nkIrK61vi0OJiWPFDnHHKiiAY4_qZ1iN7OtWc5mSNbMMUMrl1amA8r3e6lal-Cg&hash=4a6f69a62fe6fcfd04febccd00b2d5a29af10ce57e2be460bf0a8c0a27f60e73",
+      "platform": "tdesktop",
+      "proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@198.23.243.226:6361",
+      "settings": {
+        "auto_daily": true,
+        "auto_vault": true,
+        "auto_spin": true,
+        "auto_mystery": true,
+        "auto_hunt_codes": true,
+        "auto_boss": true,
+        "auto_tasks": true,
+        "auto_achievements": true,
+        "auto_votes": true,
+        "auto_story": true,
+        "auto_tag": true,
+        "auto_bio": true,
+        "auto_join_channels": true,
+        "boss_min_charges": 10,
+        "auto_tower": false,
+        "tower_stake": 1000,
+        "tower_target_floor": 1,
+        "tower_mode": "normal",
+        "auto_wallet": true
+      },
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+      "telethon": {
+        "phone": "+2348064925735",
+        "tg_id": 1770956818,
+        "session_str": "1BJWap1sBu69AWvidq_Qn97tQjLQTeqQcyH1DxOu03RcxiPuxYCznN_50ASlDp1Ez7X7gBkEu9iiDTND5Va8eaV8VUddIIi-7G_gheQE3mWHNdV6c0Hh-we5dfSMaDCgxgYHOD2x8Ap_BhOcu9rNl4Za1Y547_YBmuQgHPt3PMs6JwCb4DTO2D5jDBeijA1eEfzWhWssu1oq9LwjdlTxgNDXCsQgjS6nIt0osmMqogPwwiegoq46-D9skb-lPjnSkgxjm6OFQ-CUhyLlGv6kLjUYPKlMIDQnr9azk9cs55mPIwSc7nfT1uh4P8EbDqVmGXM6EuH2wfMaBLVT0S8sHDEpsFfk21Dc=",
+        "use_proxy": true,
+        "mtproto_proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@198.23.243.226:6361",
+        "device": {
+          "device_model": "PC 64bit",
+          "system_version": "Windows 11",
+          "app_version": "5.4.1 x64",
+          "lang_code": "en",
+          "system_lang_code": "en"
+        },
+        "bot_peer": {
+          "id": 9269075166,
+          "access_hash": -7302511305387940483
+        }
+      },
+      "wallet": {
+        "address": "UQCGjsubN3sei6BiYuWAHiit8ynx0gPJqYl9Pnb0CidxFj69",
+        "connected": true,
+        "version": "v4r2"
+      }
+    },
+    {
+      "name": "Prince Boy Frank \u23f3MY AGE APP",
+      "enabled": true,
+      "init_data": "query_id=AAGhyPdWAwAAAKHI91Zj69Qn&user=%7B%22id%22%3A7901530273%2C%22first_name%22%3A%22Prince%20Boy%22%2C%22last_name%22%3A%22Frank%20%E2%8F%B3MY%20AGE%20APP%22%2C%22username%22%3A%22princeboi111%22%2C%22language_code%22%3A%22en%22%2C%22allows_write_to_pm%22%3Atrue%2C%22photo_url%22%3A%22https%3A%5C%2F%5C%2Ft.me%5C%2Fi%5C%2Fuserpic%5C%2F320%5C%2Fn6DxAK-utI3jUJF7TdZDstSO7p7qoipDKue7jGNp-bjV1ALo1nk72w6IOX0yroos.svg%22%7D&auth_date=1796248025&signature=BjP2izuSlv679LPIQv2IemeHdU4TpPAGLUqrqhJDRh_yfFpsQi1vnMQvPoIYhHwJc2EWF5pmqH4BITVTBDYLBg&hash=677adb08c83098e89dd3ed60dd180a8d4d5f3122db2cf1cdcfd231618ff88cda",
+      "platform": "tdesktop",
+      "proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@38.154.185.97:6370",
+      "settings": {
+        "auto_daily": true,
+        "auto_vault": true,
+        "auto_spin": true,
+        "auto_mystery": true,
+        "auto_hunt_codes": true,
+        "auto_boss": true,
+        "auto_tasks": true,
+        "auto_achievements": true,
+        "auto_votes": true,
+        "auto_story": true,
+        "auto_tag": true,
+        "auto_bio": true,
+        "auto_join_channels": true,
+        "boss_min_charges": 10,
+        "auto_tower": true,
+        "tower_stake": 1000,
+        "tower_target_floor": 1,
+        "tower_mode": "normal",
+        "auto_wallet": true
+      },
+      "user_agent": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/116.0",
+      "telethon": {
+        "phone": "+2349035893792",
+        "tg_id": 7901530273,
+        "session_str": "1BJWap1sBu3f88aXh09wmJCSlW2dm_SX4RceTvO3qqchv36gdfj0tJWH-QXFfaYqewRqwW7aC7KY3YiThvuG0bIoNfwRZ-H5myKTPwmxNevYu6t2SiHXvXocUub9VeL6mIjvW83meSnsJYfJ_Ly8cPoDRkHFnyGfr9BiC-DaGzYlZLrfsoo-gX9n6EAffw50hUoQqZXaV8-AGAKTBIDsEyEmKB833scQWMIptEOjzbgBWZp6iFKmNpGZeRMmhiY4g_ckZkGdTbrgwfcr-knDfAolE8TLmfR2j-c9ndeyEFu_9wkNIoTa1rZqIK49mTQghhyuYVoMJs9KYYXMBYcvbWCXzbQmGHv0=",
+        "use_proxy": true,
+        "mtproto_proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@38.154.185.97:6370",
+        "device": {
+          "device_model": "ZenBook 14 OLED",
+          "system_version": "Windows 11",
+          "app_version": "5.8.3 x64",
+          "lang_code": "en",
+          "system_lang_code": "en-US"
+        },
+        "bot_peer": {
+          "id": 9269075166,
+          "access_hash": 8668926983957425943
+        },
+        "app_id": 34415830,
+        "login_method": "otp",
+        "linked_at": 1796248025
+      },
+      "wallet": {
+        "address": "UQCNy090VxIUGmyF9aOH2YqOp2js3Tiu1pWTdk6htK3iLLxP",
+        "connected": true,
+        "version": "v4r2",
+        "raw_address": "0:8dcb4f745712141a6c85f5a387d98a8ea768ecdd38aed69593764ea1b4ade22c"
+      }
+    },
+    {
+      "name": "Angela\ud83e\uddb4\u23f3MY AGE APP Okposi \ud83d\udc3e",
+      "enabled": true,
+      "init_data": "query_id=AAFA9_9oAgAAAED3_2jLHpB0&user=%7B%22id%22%3A6056572736%2C%22first_name%22%3A%22Angela%F0%9F%A6%B4%E2%8F%B3MY%20AGE%20APP%22%2C%22last_name%22%3A%22Okposi%20%F0%9F%90%BE%22%2C%22username%22%3A%22Anokposi%22%2C%22language_code%22%3A%22en%22%2C%22allows_write_to_pm%22%3Atrue%2C%22photo_url%22%3A%22https%3A%5C%2F%5C%2Ft.me%5C%2Fi%5C%2Fuserpic%5C%2F320%5C%2FFsr1YfzFNmcS7yBYbo4I2IbasyiWqmlUaiu0kYZPTyqXMwHSvVwVO3YKcDh8YVZr.svg%22%7D&auth_date=1796234457&signature=yhgMGoPWXuIt4PWKsxfXlWZ4yAOiw-cHTGnkn1ypksJLf-qQ6h3Rz8UkIm9rZZFFA6AvhNRpRY6kHFOAa1xLDA&hash=f8a0deffbf7886f189a6babfa27d01481bc6b93b1a1b40665733e0ec97259494",
+      "platform": "tdesktop",
+      "proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@198.46.161.42:5092",
+      "settings": {
+        "auto_daily": true,
+        "auto_vault": true,
+        "auto_spin": true,
+        "auto_mystery": true,
+        "auto_hunt_codes": true,
+        "auto_boss": true,
+        "auto_tasks": true,
+        "auto_achievements": true,
+        "auto_votes": true,
+        "auto_story": true,
+        "auto_tag": true,
+        "auto_bio": true,
+        "auto_join_channels": true,
+        "boss_min_charges": 10,
+        "auto_tower": false,
+        "tower_stake": 1000,
+        "tower_target_floor": 1,
+        "tower_mode": "normal",
+        "auto_wallet": true
+      },
+      "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_5_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+      "telethon": {
+        "phone": "+2349071161889",
+        "tg_id": 6056572736,
+        "session_str": "1BJWap1sBu5MtKagBD2p6Cj55e3PyOHb42hWOsuy97zdgi4WNvPUT0h5vUcCRx_H9i3enPrjET0DLH-mecssefE2CxDCK0N-r4d631qVrx7EEXmeky19I9AjebYb5QEqTMtJr4clm8UukogrYOTHhEglKRVw8NMQc0Lvwl5gMq92KTElpGElG3E3qlrI-PEj_o6937TLprwbWOXHAnM2tHRt-zO2c_-wY32lyaFfJjKyIlJrvOG3Q-Bd1VIbd-EwdtvJlDZiHabAjB8gK1BAkY8Rgxr4JWPzrfi-XANejpu-fejovPind4dHMt4N2_h4oSrnWW0qz8LjUM-hRJXndYZ4KvM7JW5o=",
+        "use_proxy": true,
+        "mtproto_proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@198.46.161.42:5092",
+        "device": {
+          "device_model": "MacBook Pro",
+          "system_version": "macOS 14.5",
+          "app_version": "10.14.1",
+          "lang_code": "en",
+          "system_lang_code": "en"
+        },
+        "bot_peer": {
+          "id": 9269075166,
+          "access_hash": 5390921723047190661
+        }
+      },
+      "wallet": {
+        "address": "UQBEKe6WMX_qNUOvEWhT_j6aOwJxPZwRpt1BYET4O0bRG4x4",
+        "connected": true,
+        "version": "v4r2",
+        "raw_address": "0:4429ee96317fea3543af116853fe3e9a3b02713d9c11a6dd416044f83b46d11b"
+      }
+    },
+    {
+      "name": "Kadiri Emmanuel \u23f3MY AGE APP",
+      "enabled": true,
+      "init_data": "query_id=AAHBZ9UPBAAAAMFn1Q-EENJx&user=%7B%22id%22%3A8855578561%2C%22first_name%22%3A%22Kadiri%22%2C%22last_name%22%3A%22Emmanuel%20%E2%8F%B3MY%20AGE%20APP%22%2C%22language_code%22%3A%22en%22%2C%22allows_write_to_pm%22%3Atrue%2C%22photo_url%22%3A%22https%3A%5C%2F%5C%2Ft.me%5C%2Fi%5C%2Fuserpic%5C%2F320%5C%2FeBn3na9-urmgxA3hPddvTz9I3WoUcnb6bg_XTeBRC__uFw_juEzznKVUA3QdQOlk.svg%22%7D&auth_date=1796275157&signature=0YlJ9iz03TPQDmvB7_bBtbrk6cuO0cghmwGyjvs-QnCbpG5r6fUER1UhKhz4x50WBQ3EwTCNuW1pDYLyZj3PCw&hash=22334a64c45a41b85ed12e0593e7636b4f0edd5a45188bd0937e54ee33bc56f0",
+      "platform": "tdesktop",
+      "proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@191.96.254.138:6185",
+      "settings": {
+        "auto_daily": true,
+        "auto_vault": true,
+        "auto_spin": true,
+        "auto_mystery": true,
+        "auto_hunt_codes": true,
+        "auto_boss": true,
+        "auto_tasks": true,
+        "auto_achievements": true,
+        "auto_votes": true,
+        "auto_story": true,
+        "auto_tag": true,
+        "auto_bio": true,
+        "auto_join_channels": true,
+        "auto_wallet": true,
+        "boss_min_charges": 10,
+        "auto_tower": false,
+        "tower_stake": 1000,
+        "tower_target_floor": 1,
+        "tower_mode": "normal"
+      },
+      "user_agent": "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "telethon": {
+        "phone": "+2349160326215",
+        "tg_id": 8855578561,
+        "session_str": "1BJWap1sBuy2kxsQQHOCWXp70Qbwg1qdLdhSbx7O2O8n-QmGethiYE2wERP4dmnEdJLtwPfIWRl9kRp6HdZgQ9Ah4__tWSkYv0EXN8BxrWEmfiUE6xPDUC-KyBvnLZAk2qjK6BjywVxNorGDqSgrPG-yApRIImXd6EOrUwQRb-DX4qbSGMWG8njdg9_Fdk03diF0dA1ZcromgqRwnwFqN4mArwMrH3BgBEQq8uhhFz8cAWFBLdaNiMXG6BZDbIsusKBOU0aDXyE6j0qLYL_MGXeSya-d_KfnRuSMCbmURI6Pt8HvOAPVf9pNcvvhFa6wdTZDGSCOyquIPf1J7t8Y86qfwGpgm7rE=",
+        "use_proxy": true,
+        "mtproto_proxy": "socks5://fdkvfpmk:bsd6d7oqqn1u@191.96.254.138:6185",
+        "device": {
+          "device_model": "Inspiron 15 3520",
+          "system_version": "Windows 10",
+          "app_version": "5.8.3 x64",
+          "lang_code": "en",
+          "system_lang_code": "en-US"
+        },
+        "bot_peer": {
+          "id": 9269075166,
+          "access_hash": 7276081835245738687
+        },
+        "app_id": 34415830,
+        "login_method": "otp",
+        "linked_at": 1796175354
+      },
+      "wallet": {
+        "address": "UQB6MXtP2geVcln8E4Yk4BqpMarRUv7O5qNzmuD5dxZD7k5F",
+        "connected": true,
+        "version": "v4r2",
+        "raw_address": "0:7a317b4fda07957259fc138624e01aa931aad152fecee6a3739ae0f9771643ee"
+      }
+    }
+  ],
+  "intervals": {
+    "routine_check_interval_seconds": 14400,
+    "vault_boss_check_interval_seconds": 1800,
+    "account_delay_min_seconds": 45.0,
+    "account_delay_max_seconds": 135.0,
+    "quiet_hours_enabled": true,
+    "quiet_hours_start": "00:00",
+    "quiet_hours_end": "06:00",
+    "quiet_hours_tz_offset": 1,
+    "max_concurrent_accounts": 10,
+    "step_delay_min_seconds": 4.0,
+    "step_delay_max_seconds": 12.0,
+    "shared_proxy_gap_min_seconds": 1.5,
+    "shared_proxy_gap_max_seconds": 3.5,
+    "startup_prompt_timeout_seconds": 30,
+    "init_data_refresh_seconds": 75600,
+    "mtproto_min_gap_seconds": 15.0,
+    "mtproto_max_gap_seconds": 32.0
+  }
+}
