@@ -861,42 +861,52 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
                 proxy_url=chosen_mtproto_proxy if use_tg_proxy else None,
                 platform=platform,
                 device_profile=pinned_device,
+                keep_connected=True,
             )
             try:
-                sent = await otp_helper.send_code()
-                print(f"📩 Code sent {sent['delivery']} to {otp_phone}.")
-            except Exception as e:
-                print(f"❌ Failed to send OTP code: {e}")
-                continue
-
-            for code_try in range(1, 4):
-                code_in = await _prompt_line("Enter Telegram verification code (or 'cancel'): ")
-                if not code_in or code_in.lower() == "cancel":
-                    break
                 try:
-                    status, payload = await otp_helper.submit_code(code_in)
-                    if status == "ok":
-                        res = payload
+                    sent = await otp_helper.send_code()
+                    print(f"📩 Code sent {sent['delivery']} to {otp_phone}.")
+                except Exception as e:
+                    print(f"❌ Failed to send OTP code: {e}")
+                    continue
+
+                for code_try in range(1, 4):
+                    code_in = await _prompt_line("Enter Telegram verification code (or 'cancel'): ")
+                    if not code_in or code_in.lower() == "cancel":
                         break
-                    if status == "2fa_needed":
-                        for pw_try in range(1, 4):
-                            pw = await _ask_2fa()
-                            try:
-                                res = await otp_helper.submit_2fa(pw)
-                                break
-                            except Exception as pw_err:
-                                if "PasswordHashInvalid" in type(pw_err).__name__ and pw_try < 3:
-                                    print("⚠️ Incorrect 2FA password. Try again.")
-                                    continue
-                                raise
+                    try:
+                        status, payload = await otp_helper.submit_code(code_in)
+                        if status == "ok":
+                            res = payload
+                            break
+                        if status == "2fa_needed":
+                            for pw_try in range(1, 4):
+                                pw = await _ask_2fa()
+                                try:
+                                    res = await otp_helper.submit_2fa(pw)
+                                    break
+                                except Exception as pw_err:
+                                    if "PasswordHashInvalid" in type(pw_err).__name__ and pw_try < 3:
+                                        print("⚠️ Incorrect 2FA password. Try again.")
+                                        continue
+                                    raise
+                            break
+                    except ValueError as val_err:
+                        if code_try < 3:
+                            print(f"⚠️ {val_err}")
+                            continue
+                        print(f"❌ Phone OTP login failed: {val_err}")
                         break
-                except Exception as otp_err:
-                    ename = type(otp_err).__name__
-                    if "PhoneCodeInvalid" in ename and code_try < 3:
-                        print("⚠️ Invalid OTP code. Please try again.")
-                        continue
-                    print(f"❌ Phone OTP login failed: {otp_err}")
-                    break
+                    except Exception as otp_err:
+                        ename = type(otp_err).__name__
+                        if "PhoneCodeInvalid" in ename and code_try < 3:
+                            print("⚠️ Invalid OTP code. Please try again.")
+                            continue
+                        print(f"❌ Phone OTP login failed: {otp_err}")
+                        break
+            finally:
+                await otp_helper.close()
             if res is None:
                 continue
 

@@ -56,6 +56,25 @@ except ImportError:  # pragma: no cover
     HAS_TELETHON = False
     _REVOKED_ERRORS = ()
 
+    class _TelethonStubError(Exception):
+        pass
+
+    AuthKeyDuplicatedError = _TelethonStubError  # type: ignore[misc, assignment]
+    AuthKeyInvalidError = _TelethonStubError  # type: ignore[misc, assignment]
+    AuthKeyUnregisteredError = _TelethonStubError  # type: ignore[misc, assignment]
+    FloodWaitError = _TelethonStubError  # type: ignore[misc, assignment]
+    PasswordHashInvalidError = _TelethonStubError  # type: ignore[misc, assignment]
+    PeerIdInvalidError = _TelethonStubError  # type: ignore[misc, assignment]
+    PhoneCodeExpiredError = _TelethonStubError  # type: ignore[misc, assignment]
+    PhoneCodeInvalidError = _TelethonStubError  # type: ignore[misc, assignment]
+    PhoneNumberInvalidError = _TelethonStubError  # type: ignore[misc, assignment]
+    SessionPasswordNeededError = _TelethonStubError  # type: ignore[misc, assignment]
+    SessionRevokedError = _TelethonStubError  # type: ignore[misc, assignment]
+    UserAlreadyParticipantError = _TelethonStubError  # type: ignore[misc, assignment]
+    UserDeactivatedBanError = _TelethonStubError  # type: ignore[misc, assignment]
+    UserDeactivatedError = _TelethonStubError  # type: ignore[misc, assignment]
+    UserIdInvalidError = _TelethonStubError  # type: ignore[misc, assignment]
+
 try:
     import python_socks  # type: ignore[import-untyped]
 
@@ -1330,8 +1349,8 @@ class TelethonQRLogin:
 
 class TelethonOTPLogin:
     """
-    Two-step Phone + OTP login helper supporting both interactive CLI sessions and
-    stateless multi-turn Telegram Hub conversations (persists temp auth_key across steps).
+    Two-step Phone + OTP login helper supporting both persistent single-connection
+    MTProto handshakes (recommended over proxies) and stateless temp_session_str fallback.
     """
 
     def __init__(
@@ -1346,6 +1365,7 @@ class TelethonOTPLogin:
         temp_session_str: Optional[str] = None,
         phone_code_hash: Optional[str] = None,
         warmup_delay: bool = True,
+        keep_connected: bool = False,
     ):
         self.api_id = int(api_id)
         self.api_hash = str(api_hash).strip()
@@ -1355,8 +1375,10 @@ class TelethonOTPLogin:
         self.platform = platform or "tdesktop"
         self.session_dir = session_dir
         self.warmup_delay = warmup_delay
+        self.keep_connected = bool(keep_connected)
         self.temp_session_str = temp_session_str
         self.phone_code_hash = phone_code_hash
+        self._client: Optional["TelegramClient"] = None
         self.device_profile = (
             normalize_device_profile(device_profile, self.platform)
             or _telethon_device_kwargs(self.platform, self.phone or str(self.api_id))
@@ -1386,12 +1408,40 @@ class TelethonOTPLogin:
             **self.device_profile,
         )
 
-    async def send_code(self) -> Dict[str, Any]:
-        """Connects with the pinned device & proxy, sends OTP, and preserves temp auth_key."""
-        self._check_deps()
+    async def close(self) -> None:
+        """Cleanly disconnects and releases any persistent OTP TelegramClient."""
+        client = self._client
+        self._client = None
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    async def _acquire_client(self) -> Tuple["TelegramClient", bool]:
+        """Returns (connected_client, should_disconnect_after_call)."""
+        if self.keep_connected:
+            if self._client is None:
+                self._client = self._new_client(self.temp_session_str)
+            try:
+                if not self._client.is_connected():
+                    await self._client.connect()
+                return self._client, False
+            except Exception:
+                await self.close()
+                self._client = self._new_client(self.temp_session_str)
+                await self._client.connect()
+                return self._client, False
+
         client = self._new_client(self.temp_session_str)
+        await client.connect()
+        return client, True
+
+    async def send_code(self) -> Dict[str, Any]:
+        """Connects with the pinned device & proxy, sends OTP, and preserves live session."""
+        self._check_deps()
+        client, should_close = await self._acquire_client()
         try:
-            await client.connect()
             sent = await client.send_code_request(self.phone)
             self.phone_code_hash = sent.phone_code_hash
             self.temp_session_str = _export_string_session(client.session) or ""
@@ -1402,26 +1452,49 @@ class TelethonOTPLogin:
                 "delivery": _describe_sent_code_delivery(sent),
                 "device": dict(self.device_profile),
             }
+        except Exception:
+            if should_close:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+            else:
+                await self.close()
+            raise
         finally:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
+            if should_close:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
 
     async def submit_code(self, code: str) -> Tuple[str, Optional[Dict[str, Any]]]:
         """
-        Submits the verification code using the exact temp auth_key from send_code().
+        Submits the verification code over the live OTP connection (or temp auth_key).
         Returns ('ok', result_dict) or ('2fa_needed', {'temp_session_str': ...}).
         """
         self._check_deps()
-        if not self.phone_code_hash or not self.temp_session_str:
+        has_live_client = bool(self.keep_connected and self._client is not None)
+        if not self.phone_code_hash or (not self.temp_session_str and not has_live_client):
             raise RuntimeError("Pending verification state lost. Please restart phone OTP login.")
         clean_code = parse_safe_otp_code(code)
 
-        client = self._new_client(self.temp_session_str)
+        client, should_close = await self._acquire_client()
+        keep_open = False
         try:
-            await client.connect()
             try:
+                user = await client.sign_in(
+                    phone=self.phone,
+                    code=clean_code,
+                    phone_code_hash=self.phone_code_hash,
+                )
+            except (ConnectionError, OSError, EOFError):
+                if should_close or not self.temp_session_str:
+                    raise
+                await self.close()
+                self._client = self._new_client(self.temp_session_str)
+                await self._client.connect()
+                client = self._client
                 user = await client.sign_in(
                     phone=self.phone,
                     code=clean_code,
@@ -1429,7 +1502,11 @@ class TelethonOTPLogin:
                 )
             except SessionPasswordNeededError:
                 self.temp_session_str = _export_string_session(client.session) or self.temp_session_str
+                keep_open = self.keep_connected
                 return "2fa_needed", {"temp_session_str": self.temp_session_str}
+            except PhoneCodeInvalidError:
+                keep_open = self.keep_connected
+                raise
 
             result = await _bootstrap_and_extract_post_login(
                 client,
@@ -1445,20 +1522,36 @@ class TelethonOTPLogin:
             )
             return "ok", result
         finally:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
+            if should_close:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+            elif not keep_open:
+                await self.close()
 
     async def submit_2fa(self, password: str) -> Dict[str, Any]:
-        """Submits Telegram Cloud Two-Step Verification password on the active temp auth_key."""
+        """Submits Telegram Cloud Two-Step Verification password on the active OTP session."""
         self._check_deps()
-        if not self.temp_session_str:
+        has_live_client = bool(self.keep_connected and self._client is not None)
+        if not self.temp_session_str and not has_live_client:
             raise RuntimeError("Pending 2FA session expired. Please restart phone OTP login.")
-        client = self._new_client(self.temp_session_str)
+        client, should_close = await self._acquire_client()
+        keep_open = False
         try:
-            await client.connect()
-            user = await client.sign_in(password=password)
+            try:
+                user = await client.sign_in(password=password)
+            except (ConnectionError, OSError, EOFError):
+                if should_close or not self.temp_session_str:
+                    raise
+                await self.close()
+                self._client = self._new_client(self.temp_session_str)
+                await self._client.connect()
+                client = self._client
+                user = await client.sign_in(password=password)
+            except PasswordHashInvalidError:
+                keep_open = self.keep_connected
+                raise
             return await _bootstrap_and_extract_post_login(
                 client,
                 platform=self.platform,
@@ -1472,10 +1565,13 @@ class TelethonOTPLogin:
                 warmup_delay=self.warmup_delay,
             )
         finally:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
+            if should_close:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+            elif not keep_open:
+                await self.close()
 
 
 class TelethonSessionImporter:

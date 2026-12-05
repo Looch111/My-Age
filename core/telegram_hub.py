@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import html
+import inspect
 import json
 import os
 import time
@@ -118,6 +119,7 @@ class TelegramHub:
         return self._client
 
     async def close(self):
+        await self._close_pending_auth_helper()
         if self._client and not self._client.is_closed:
             await self._client.aclose()
             self._client = None
@@ -984,15 +986,34 @@ class TelegramHub:
         self.save_config(cfg)
         return saved_idx
 
+    async def _close_pending_auth_helper(self, helper: Any = None) -> None:
+        target = helper if helper is not None else self._pending_auth.pop("otp_helper", None)
+        close_fn = getattr(target, "close", None)
+        if callable(close_fn):
+            try:
+                maybe_coro = close_fn()
+                if inspect.isawaitable(maybe_coro):
+                    await maybe_coro
+            except Exception:
+                pass
+
     def _reset_pending_auth(self) -> None:
+        helper = self._pending_auth.pop("otp_helper", None)
         self.user_state = None
         self._pending_auth.clear()
+        if helper is not None:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._close_pending_auth_helper(helper))
+            except RuntimeError:
+                pass
 
     async def _send_hub_otp_code(
         self, chat_id: str, phone: str, user_msg_id: Optional[int] = None
     ) -> None:
         if user_msg_id:
             await self.delete_message(chat_id, user_msg_id)
+        await self._close_pending_auth_helper()
         pending = dict(self._pending_auth)
         otp = TelethonOTPLogin(
             api_id=pending["api_id"],
@@ -1001,10 +1022,12 @@ class TelegramHub:
             proxy_url=pending.get("mtproto_proxy") if pending.get("use_proxy") else None,
             platform=pending.get("platform", "tdesktop"),
             device_profile=pending.get("device_profile"),
+            keep_connected=True,
         )
         try:
             sent = await otp.send_code()
         except Exception as e:
+            await self._close_pending_auth_helper(otp)
             await self._send_prompt(
                 f"❌ <b>Failed to send OTP:</b> {html.escape(str(e))}\n\n"
                 "Check the phone number / Telegram proxy and send again, or cancel.",
@@ -1016,6 +1039,7 @@ class TelegramHub:
             "phone": phone,
             "phone_code_hash": sent["phone_code_hash"],
             "temp_session_str": sent["temp_session_str"],
+            "otp_helper": otp,
         })
         self.user_state = "waiting_for_otp_code"
         await self._send_prompt(
@@ -1115,6 +1139,7 @@ class TelegramHub:
         if saved_name in self.account_summaries and isinstance(self.account_summaries[saved_name], dict):
             self.account_summaries[saved_name]["last_error"] = None
 
+        await self._close_pending_auth_helper()
         await self._cleanup_prompt(chat_id, user_msg_id)
         self._reset_pending_auth()
         self.selected_account_idx = saved_idx
@@ -1147,6 +1172,7 @@ class TelegramHub:
             and data != "cancel_input"
             and data not in preserve_auth_callbacks
         ):
+            await self._close_pending_auth_helper()
             self._reset_pending_auth()
             await self._cleanup_prompt(chat_id)
 
@@ -1285,12 +1311,14 @@ class TelegramHub:
             )
 
         elif data == "cancel_input":
+            await self._close_pending_auth_helper()
             self._reset_pending_auth()
             await self._cleanup_prompt(chat_id)
             await self.answer_callback_query(cb_id, "Cancelled.")
             await self.update_dashboard()
 
         elif data in ("add_account", "add_acc_init", "auth_paste_init"):
+            await self._close_pending_auth_helper()
             self._reset_pending_auth()
             self.user_state = "waiting_for_init_data"
             await self.answer_callback_query(cb_id)
@@ -1487,6 +1515,7 @@ class TelegramHub:
             return
 
         if text.startswith("/start") or text.startswith("/hub") or text.startswith("/dashboard"):
+            await self._close_pending_auth_helper()
             self._reset_pending_auth()
             await self._cleanup_prompt(chat_id, msg_id)
             self.active_view = "main"
@@ -1494,6 +1523,7 @@ class TelegramHub:
             return
 
         if text == "/cancel":
+            await self._close_pending_auth_helper()
             self._reset_pending_auth()
             await self._cleanup_prompt(chat_id, msg_id)
             await self.update_dashboard()
@@ -1606,24 +1636,35 @@ class TelegramHub:
         if self.user_state == "waiting_for_otp_code":
             await self.delete_message(chat_id, msg_id)
             pending = dict(self._pending_auth)
-            otp = TelethonOTPLogin(
-                api_id=pending["api_id"],
-                api_hash=pending["api_hash"],
-                phone=pending.get("phone", ""),
-                proxy_url=pending.get("mtproto_proxy") if pending.get("use_proxy") else None,
-                platform=pending.get("platform", "tdesktop"),
-                device_profile=pending.get("device_profile"),
-                temp_session_str=pending.get("temp_session_str"),
-                phone_code_hash=pending.get("phone_code_hash"),
-            )
+            otp = pending.get("otp_helper")
+            if otp is None:
+                otp = TelethonOTPLogin(
+                    api_id=pending["api_id"],
+                    api_hash=pending["api_hash"],
+                    phone=pending.get("phone", ""),
+                    proxy_url=pending.get("mtproto_proxy") if pending.get("use_proxy") else None,
+                    platform=pending.get("platform", "tdesktop"),
+                    device_profile=pending.get("device_profile"),
+                    temp_session_str=pending.get("temp_session_str"),
+                    phone_code_hash=pending.get("phone_code_hash"),
+                    keep_connected=True,
+                )
+                self._pending_auth["otp_helper"] = otp
             try:
                 status, payload = await otp.submit_code(text)
+            except ValueError as e:
+                await self._send_prompt(
+                    f"⚠️ <b>{html.escape(str(e))}</b>\n"
+                    "Reply with reversed digits (e.g. <code>r47498</code>) or words (<code>eight nine...</code>), or /cancel.",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
+                )
+                return
             except Exception as e:
                 ename = type(e).__name__
                 if "PhoneCodeInvalid" in ename:
                     await self._send_prompt(
                         "⚠️ <b>Incorrect OTP code.</b>\n"
-                        "Check the latest code from Telegram and send again (or /cancel).",
+                        "Check the latest code from Telegram and send again (reversed like <code>r47498</code>), or /cancel.",
                         reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
                     )
                     return
@@ -1632,6 +1673,7 @@ class TelegramHub:
                     "Please try starting Phone + OTP recovery again or /cancel.",
                     reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
                 )
+                await self._close_pending_auth_helper()
                 self._reset_pending_auth()
                 return
 
@@ -1655,15 +1697,19 @@ class TelegramHub:
         if self.user_state == "waiting_for_otp_2fa":
             await self.delete_message(chat_id, msg_id)
             pending = dict(self._pending_auth)
-            otp = TelethonOTPLogin(
-                api_id=pending["api_id"],
-                api_hash=pending["api_hash"],
-                phone=pending.get("phone", ""),
-                proxy_url=pending.get("mtproto_proxy") if pending.get("use_proxy") else None,
-                platform=pending.get("platform", "tdesktop"),
-                device_profile=pending.get("device_profile"),
-                temp_session_str=pending.get("temp_session_str"),
-            )
+            otp = pending.get("otp_helper")
+            if otp is None:
+                otp = TelethonOTPLogin(
+                    api_id=pending["api_id"],
+                    api_hash=pending["api_hash"],
+                    phone=pending.get("phone", ""),
+                    proxy_url=pending.get("mtproto_proxy") if pending.get("use_proxy") else None,
+                    platform=pending.get("platform", "tdesktop"),
+                    device_profile=pending.get("device_profile"),
+                    temp_session_str=pending.get("temp_session_str"),
+                    keep_connected=True,
+                )
+                self._pending_auth["otp_helper"] = otp
             try:
                 res = await otp.submit_2fa(text)
             except Exception as e:
@@ -1677,6 +1723,7 @@ class TelegramHub:
                     f"❌ <b>2FA sign-in failed:</b> {html.escape(str(e))}",
                     reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
                 )
+                await self._close_pending_auth_helper()
                 self._reset_pending_auth()
                 return
 
