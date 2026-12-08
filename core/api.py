@@ -25,6 +25,14 @@ class MyAgeAPI:
         """
         return await self.client.request("POST", "welcome", body={})
 
+    async def get_eligibility(self, quiet: bool = False) -> Dict[str, Any]:
+        """
+        GET /api/eligibility (or GET /api/eligibility?q=1 when quiet=True)
+        Returns live $AGE airdrop eligibility status and requirement counters.
+        """
+        endpoint = "eligibility?q=1" if quiet else "eligibility"
+        return await self.client.request("GET", endpoint)
+
     async def get_wallet_payload(self) -> Dict[str, Any]:
         """
         GET /api/wallet

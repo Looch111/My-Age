@@ -16,6 +16,7 @@ from core.utils import (
     extract_init_data_from_url,
     load_env_file,
     normalize_proxy_url,
+    parse_myage_invite_link,
 )
 
 try:
@@ -944,21 +945,54 @@ class TelethonAuth:
             **device_kwargs,
         )
 
+    @staticmethod
+    def _to_input_user(peer: Any) -> Any:
+        """Converts InputPeerUser -> InputUser when needed for TL WebView/StartBot calls."""
+        if (
+            types is not None
+            and hasattr(types, "InputUser")
+            and hasattr(peer, "user_id")
+            and hasattr(peer, "access_hash")
+        ):
+            try:
+                if not isinstance(peer, types.InputUser):
+                    return types.InputUser(int(peer.user_id), int(peer.access_hash))
+            except (TypeError, ValueError):
+                pass
+        return peer
+
     @classmethod
     async def request_myage_webview(
         cls,
         client: "TelegramClient",
         platform: str = "tdesktop",
         bot_peer: Optional[Dict[str, Any]] = None,
+        invite_url: Optional[str] = None,
+        start_param: Optional[str] = None,
     ) -> Tuple[Optional[str], Optional[Dict[str, int]]]:
         """
         Opens @MyAgeApp WebView on a connected Telethon client. Uses cached InputPeerUser
         when available so ResolveUsername isn't repeatedly called every refresh cycle.
+        When invite_url or start_param is supplied (strictly for brand-new referred accounts),
+        launches via RequestMainWebViewRequest / RequestAppWebViewRequest / StartBotRequest
+        so Telegram cryptographically embeds start_param into signed tgWebAppData.
         Returns (raw_init_data_or_None, resolved_bot_peer_dict_or_None).
         """
+        ref_spec = parse_myage_invite_link(invite_url) if invite_url else None
+        if not ref_spec and start_param and str(start_param).strip():
+            ref_spec = {
+                "mode": "main_app",
+                "bot": cls.BOT_USERNAME,
+                "start_param": str(start_param).strip(),
+            }
+
+        target_bot = (ref_spec or {}).get("bot") or cls.BOT_USERNAME
+        same_default_bot = target_bot.lower() == cls.BOT_USERNAME.lower()
+
         cached_entity = None
         if (
-            isinstance(bot_peer, dict)
+            same_default_bot
+            and isinstance(bot_peer, dict)
             and bot_peer.get("id") is not None
             and bot_peer.get("access_hash") is not None
             and types is not None
@@ -972,35 +1006,108 @@ class TelethonAuth:
         peer = cached_entity
         resolved_meta = _extract_peer_meta(cached_entity)
         if peer is None:
-            peer = await client.get_input_entity(cls.BOT_USERNAME)
+            peer = await client.get_input_entity(target_bot)
             resolved_meta = _extract_peer_meta(peer) or resolved_meta
 
-        try:
-            res = await client(
+        norm_plat = _normalize_webview_platform(platform)
+
+        async def _call_webview(active_peer: Any, allow_peer_retry: bool) -> Any:
+            bot_user = cls._to_input_user(active_peer)
+            if not ref_spec:
+                return await client(
+                    functions.messages.RequestWebViewRequest(
+                        peer=active_peer,
+                        bot=bot_user,
+                        platform=norm_plat,
+                        url=cls.APP_URL,
+                        from_bot_menu=False,
+                    )
+                )
+
+            mode = ref_spec["mode"]
+            sp = ref_spec["start_param"]
+
+            def _is_peer_err(exc: Exception) -> bool:
+                return (
+                    isinstance(exc, (PeerIdInvalidError, UserIdInvalidError, ValueError))
+                    or "PEER_ID_INVALID" in str(exc).upper()
+                )
+
+            if mode == "bot_start" and hasattr(functions.messages, "StartBotRequest"):
+                try:
+                    await client(
+                        functions.messages.StartBotRequest(
+                            bot=bot_user,
+                            peer=active_peer,
+                            start_param=sp,
+                        )
+                    )
+                except Exception as start_err:
+                    if allow_peer_retry and _is_peer_err(start_err):
+                        raise
+                    log.debug(f"StartBotRequest note before WebView launch: {start_err}")
+
+            if (
+                mode == "named_app"
+                and ref_spec.get("short_name")
+                and hasattr(functions.messages, "RequestAppWebViewRequest")
+                and types is not None
+                and hasattr(types, "InputBotAppShortName")
+            ):
+                try:
+                    return await client(
+                        functions.messages.RequestAppWebViewRequest(
+                            peer=active_peer,
+                            app=types.InputBotAppShortName(
+                                bot_id=bot_user,
+                                short_name=ref_spec["short_name"],
+                            ),
+                            platform=norm_plat,
+                            write_allowed=True,
+                            start_param=sp,
+                        )
+                    )
+                except Exception as app_err:
+                    if allow_peer_retry and _is_peer_err(app_err):
+                        raise
+                    log.debug(f"RequestAppWebViewRequest fallback -> MainWebView: {app_err}")
+
+            if hasattr(functions.messages, "RequestMainWebViewRequest"):
+                try:
+                    return await client(
+                        functions.messages.RequestMainWebViewRequest(
+                            peer=active_peer,
+                            bot=bot_user,
+                            platform=norm_plat,
+                            start_param=sp,
+                        )
+                    )
+                except Exception as main_err:
+                    if allow_peer_retry and _is_peer_err(main_err):
+                        raise
+                    log.debug(f"RequestMainWebViewRequest fallback -> RequestWebView: {main_err}")
+
+            return await client(
                 functions.messages.RequestWebViewRequest(
-                    peer=peer,
-                    bot=peer,
-                    platform=_normalize_webview_platform(platform),
+                    peer=active_peer,
+                    bot=bot_user,
+                    platform=norm_plat,
                     url=cls.APP_URL,
                     from_bot_menu=False,
+                    start_param=sp,
                 )
             )
+
+        try:
+            res = await _call_webview(peer, allow_peer_retry=(cached_entity is not None))
         except Exception as e:
             if cached_entity is not None and (
                 isinstance(e, (PeerIdInvalidError, UserIdInvalidError, ValueError))
                 or "PEER_ID_INVALID" in str(e).upper()
             ):
-                peer = await client.get_input_entity(cls.BOT_USERNAME)
+                peer = await client.get_input_entity(target_bot)
                 resolved_meta = _extract_peer_meta(peer) or resolved_meta
-                res = await client(
-                    functions.messages.RequestWebViewRequest(
-                        peer=peer,
-                        bot=peer,
-                        platform=_normalize_webview_platform(platform),
-                        url=cls.APP_URL,
-                        from_bot_menu=False,
-                    )
-                )
+                res = await _call_webview(peer, allow_peer_retry=False)
             else:
                 raise
 
@@ -1174,6 +1281,25 @@ class TelethonAuth:
                         pass
 
 
+def _init_data_has_start_param(
+    raw_init_data: Optional[str],
+    expected_param: Optional[str] = None,
+) -> bool:
+    """Checks whether Telegram-signed initData carries start_param (optionally matching expected)."""
+    if not raw_init_data:
+        return False
+    try:
+        qs = urllib.parse.parse_qs(raw_init_data, keep_blank_values=False)
+        vals = qs.get("start_param") or []
+        if not vals or not vals[0].strip():
+            return False
+        if expected_param is not None:
+            return vals[0].strip() == str(expected_param).strip()
+        return True
+    except Exception:
+        return False
+
+
 async def _bootstrap_and_extract_post_login(
     client: "TelegramClient",
     platform: str,
@@ -1185,14 +1311,37 @@ async def _bootstrap_and_extract_post_login(
     user: Any = None,
     session_dir: Optional[str] = "sessions",
     warmup_delay: bool = True,
+    invite_url: Optional[str] = None,
+    existing_tg_ids: Optional[set[int]] = None,
+    referrer_tg_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Shared post-authentication warm-up, SQLite session commit, bot_peer resolution,
     and @MyAgeApp WebView extraction for QR, OTP, and imported sessions.
+    Automatically enforces self-referral and existing-account kill switches before
+    opening the Mini App WebView when invite_url is supplied.
     """
     me = user or await client.get_me()
     identity = _extract_user_identity(me)
     tg_id = identity.get("tg_id")
+
+    effective_invite: Optional[str] = invite_url
+    referral_blocked_reason: Optional[str] = None
+    parsed_ref = parse_myage_invite_link(effective_invite) if effective_invite else None
+    if effective_invite:
+        if not parsed_ref:
+            effective_invite = None
+            referral_blocked_reason = "invalid_invite"
+        elif referrer_tg_id is not None and tg_id is not None and int(tg_id) == int(referrer_tg_id):
+            effective_invite = None
+            parsed_ref = None
+            referral_blocked_reason = "self_referral"
+            log.warning("Self-referral detected on login — stripped referral param and opened direct WebView.")
+        elif existing_tg_ids and tg_id is not None and int(tg_id) in existing_tg_ids:
+            effective_invite = None
+            parsed_ref = None
+            referral_blocked_reason = "existing_account"
+            log.info("Logged-in account already exists in config — stripped referral param and opened direct WebView.")
 
     # Warm up client state cleanly before touching RequestWebViewRequest so Telegram does
     # not treat a freshly minted session as an instant single-RPC automation bot.
@@ -1207,13 +1356,22 @@ async def _bootstrap_and_extract_post_login(
     init_data: Optional[str] = None
     bot_peer_meta: Optional[Dict[str, int]] = None
     try:
-        wv_res = await TelethonAuth.request_myage_webview(client, platform=platform)
+        wv_res = await TelethonAuth.request_myage_webview(
+            client,
+            platform=platform,
+            invite_url=effective_invite,
+        )
         if isinstance(wv_res, tuple):
             init_data, bot_peer_meta = wv_res
         else:
             init_data = wv_res
     except Exception as e:
         log.warning(f"Telegram login succeeded, but RequestWebView failed: {e}")
+
+    expected_sp = parsed_ref.get("start_param") if parsed_ref else None
+    referral_param_embedded = bool(
+        effective_invite and init_data and _init_data_has_start_param(init_data, expected_sp)
+    )
 
     session_str = _export_string_session(getattr(client, "session", None)) or ""
     if tg_id is not None and session_str and session_dir:
@@ -1241,6 +1399,9 @@ async def _bootstrap_and_extract_post_login(
         "app_id": int(api_id),
         "login_method": login_method,
         "linked_at": int(time.time()),
+        "referral_invite_used": effective_invite if referral_param_embedded else None,
+        "referral_param_embedded": referral_param_embedded,
+        "referral_blocked_reason": referral_blocked_reason,
     }
 
 
@@ -1261,6 +1422,9 @@ class TelethonQRLogin:
         device_profile: Optional[Dict[str, str]] = None,
         session_dir: Optional[str] = "sessions",
         warmup_delay: bool = True,
+        invite_url: Optional[str] = None,
+        existing_tg_ids: Optional[set[int]] = None,
+        referrer_tg_id: Optional[int] = None,
     ):
         self.api_id = int(api_id)
         self.api_hash = str(api_hash).strip()
@@ -1270,6 +1434,9 @@ class TelethonQRLogin:
         self.seed = seed
         self.session_dir = session_dir
         self.warmup_delay = warmup_delay
+        self.invite_url = invite_url
+        self.existing_tg_ids = set(existing_tg_ids) if existing_tg_ids else None
+        self.referrer_tg_id = referrer_tg_id
         self.device_profile = (
             normalize_device_profile(device_profile, self.platform)
             or _telethon_device_kwargs(self.platform, self.seed or str(self.api_id))
@@ -1339,6 +1506,9 @@ class TelethonQRLogin:
                 user=user,
                 session_dir=self.session_dir,
                 warmup_delay=self.warmup_delay,
+                invite_url=self.invite_url,
+                existing_tg_ids=self.existing_tg_ids,
+                referrer_tg_id=self.referrer_tg_id,
             )
         finally:
             try:
@@ -1366,6 +1536,9 @@ class TelethonOTPLogin:
         phone_code_hash: Optional[str] = None,
         warmup_delay: bool = True,
         keep_connected: bool = False,
+        invite_url: Optional[str] = None,
+        existing_tg_ids: Optional[set[int]] = None,
+        referrer_tg_id: Optional[int] = None,
     ):
         self.api_id = int(api_id)
         self.api_hash = str(api_hash).strip()
@@ -1378,6 +1551,9 @@ class TelethonOTPLogin:
         self.keep_connected = bool(keep_connected)
         self.temp_session_str = temp_session_str
         self.phone_code_hash = phone_code_hash
+        self.invite_url = invite_url
+        self.existing_tg_ids = set(existing_tg_ids) if existing_tg_ids else None
+        self.referrer_tg_id = referrer_tg_id
         self._client: Optional["TelegramClient"] = None
         self.device_profile = (
             normalize_device_profile(device_profile, self.platform)
@@ -1519,6 +1695,9 @@ class TelethonOTPLogin:
                 user=user,
                 session_dir=self.session_dir,
                 warmup_delay=self.warmup_delay,
+                invite_url=self.invite_url,
+                existing_tg_ids=self.existing_tg_ids,
+                referrer_tg_id=self.referrer_tg_id,
             )
             return "ok", result
         finally:
@@ -1563,6 +1742,9 @@ class TelethonOTPLogin:
                 user=user,
                 session_dir=self.session_dir,
                 warmup_delay=self.warmup_delay,
+                invite_url=self.invite_url,
+                existing_tg_ids=self.existing_tg_ids,
+                referrer_tg_id=self.referrer_tg_id,
             )
         finally:
             if should_close:
@@ -1587,6 +1769,9 @@ class TelethonSessionImporter:
         device_profile: Optional[Dict[str, str]] = None,
         session_dir: Optional[str] = "sessions",
         warmup_delay: bool = True,
+        invite_url: Optional[str] = None,
+        existing_tg_ids: Optional[set[int]] = None,
+        referrer_tg_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         if not HAS_TELETHON:
             raise RuntimeError("Telethon is not installed. Run: .venv/bin/pip install -r requirements.txt")
@@ -1637,6 +1822,9 @@ class TelethonSessionImporter:
                 user=None,
                 session_dir=session_dir,
                 warmup_delay=warmup_delay,
+                invite_url=invite_url,
+                existing_tg_ids=existing_tg_ids,
+                referrer_tg_id=referrer_tg_id,
             )
         finally:
             try:

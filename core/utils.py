@@ -432,19 +432,26 @@ def _proxy_conflict_score(
     proxy_url: Optional[str],
     usage: Tuple[Dict[str, int], Dict[str, int], Dict[str, int], Dict[str, int], Dict[str, int]],
     bad_hosts: Optional[set[str]] = None,
-) -> Tuple[int, int, int, int, int, int]:
+    avoid_hosts: Optional[set[str]] = None,
+    avoid_subnets: Optional[set[str]] = None,
+) -> Tuple[int, int, int, int, int, int, int, int]:
     """
     Lower score = cleaner, healthy proxy. Penalizes temporarily failed proxy hosts first,
-    then avoids sharing an IP host, then IPv4 /24 subnet, then exact duplicate URLs.
+    then strictly avoids referrer/excluded hosts & /24 subnets, then avoids sharing an IP
+    host, then IPv4 /24 subnet, then exact duplicate URLs.
     """
     norm = normalize_proxy_url(proxy_url) if proxy_url else None
     if not norm:
-        return (999999, 999999, 999999, 999999, 999999, 999999)
+        return (999999, 999999, 999999, 999999, 999999, 999999, 999999, 999999)
     enabled_hosts, enabled_subnets, all_hosts, all_subnets, all_urls = usage
     host, subnet = extract_proxy_host_and_subnet(norm)
     is_bad = 1 if (host and bad_hosts and host in bad_hosts) else 0
+    is_avoid_host = 1 if (host and avoid_hosts and host in avoid_hosts) else 0
+    is_avoid_subnet = 1 if (subnet and avoid_subnets and subnet in avoid_subnets) else 0
     return (
         is_bad,
+        is_avoid_host,
+        is_avoid_subnet,
         enabled_hosts.get(host, 0) if host else 0,
         enabled_subnets.get(subnet, 0) if subnet else 0,
         all_hosts.get(host, 0) if host else 0,
@@ -459,10 +466,12 @@ def pick_unused_proxy(
     exclude_proxies: Optional[set[str]] = None,
     exclude_account_idx: Optional[int] = None,
     cooldown_file: Optional[str] = "sessions/cooldowns.json",
+    avoid_hosts: Optional[set[str]] = None,
+    avoid_subnets: Optional[set[str]] = None,
 ) -> Optional[str]:
     """
     Picks the cleanest healthy proxy from proxies.txt:
-    1) Healthy unused host & unused /24 subnet
+    1) Healthy unused host & unused /24 subnet (and distinct from avoid_hosts/avoid_subnets)
     2) Healthy unused host (if unique /24 subnets are exhausted)
     3) Least-shared proxy when pool capacity is smaller than account count
     """
@@ -473,6 +482,8 @@ def pick_unused_proxy(
     accounts = config.get("accounts") or []
     usage = _collect_proxy_usage(accounts, exclude_account_idx=exclude_account_idx)
     bad_hosts = _collect_bad_proxy_hosts(cooldown_file)
+    norm_avoid_hosts = {str(h).strip().lower() for h in (avoid_hosts or set()) if h}
+    norm_avoid_subnets = {str(s).strip().lower() for s in (avoid_subnets or set()) if s}
     excluded = {
         norm
         for raw in (exclude_proxies or set())
@@ -483,7 +494,16 @@ def pick_unused_proxy(
 
     best_idx = min(
         range(len(candidates)),
-        key=lambda idx: (*_proxy_conflict_score(candidates[idx], usage, bad_hosts=bad_hosts), idx),
+        key=lambda idx: (
+            *_proxy_conflict_score(
+                candidates[idx],
+                usage,
+                bad_hosts=bad_hosts,
+                avoid_hosts=norm_avoid_hosts,
+                avoid_subnets=norm_avoid_subnets,
+            ),
+            idx,
+        ),
     )
     return candidates[best_idx]
 
@@ -588,6 +608,7 @@ def default_account_settings() -> Dict[str, Any]:
         "auto_bio": True,
         "auto_join_channels": False,
         "auto_wallet": True,
+        "auto_eligibility": True,
         "boss_min_charges": 10,
         "auto_tower": False,
         "tower_stake": 1000,
@@ -787,6 +808,8 @@ def upsert_account_record(
     auto_assign_proxy: bool = True,
     platform: Optional[str] = None,
     telethon_cfg: Optional[Dict[str, Any]] = None,
+    avoid_proxy_hosts: Optional[set[str]] = None,
+    avoid_proxy_subnets: Optional[set[str]] = None,
 ) -> int:
     """Updates an existing account (by index or Telegram user ID) or appends a new account."""
     accounts = config.setdefault("accounts", [])
@@ -839,11 +862,20 @@ def upsert_account_record(
             acc["proxy"] = norm_proxy
             acc.pop("proxy_locked_direct", None)
         elif auto_assign_proxy and not acc.get("proxy") and not acc.get("proxy_locked_direct"):
-            acc["proxy"] = pick_unused_proxy(config, exclude_account_idx=matched_idx)
+            acc["proxy"] = pick_unused_proxy(
+                config,
+                exclude_account_idx=matched_idx,
+                avoid_hosts=avoid_proxy_hosts,
+                avoid_subnets=avoid_proxy_subnets,
+            )
         return matched_idx
 
     if not norm_proxy and auto_assign_proxy:
-        norm_proxy = pick_unused_proxy(config)
+        norm_proxy = pick_unused_proxy(
+            config,
+            avoid_hosts=avoid_proxy_hosts,
+            avoid_subnets=avoid_proxy_subnets,
+        )
 
     resolved_platform = (platform or "tdesktop").strip() or "tdesktop"
     new_acc: Dict[str, Any] = {
@@ -1005,3 +1037,430 @@ def inspect_vault_state(
         "full_local_ts": None,
         "est_amount": est_amount,
     }
+
+
+PENDING_REFERRAL_TTL_SECONDS = 48 * 3600
+RECENT_REFERRAL_CHAIN_GUARD_SECONDS = 24 * 3600
+
+
+def parse_myage_invite_link(invite_url: Optional[str]) -> Optional[Dict[str, str]]:
+    """
+    Parses a My Age Telegram invite link (from S.invite) into structured WebView launch args:
+      - https://t.me/MyAgeApp?startapp=<CODE>             -> mode='main_app'
+      - https://t.me/MyAgeApp/<short>?startapp=<CODE>     -> mode='named_app'
+      - https://t.me/MyAgeApp?start=<CODE>                -> mode='bot_start'
+    Returns None for invalid/empty URLs or missing start parameter.
+    """
+    if not isinstance(invite_url, str):
+        return None
+    raw = invite_url.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    if "://" not in raw and raw.lower().startswith(("t.me/", "telegram.me/")):
+        raw = "https://" + raw
+    parsed = urllib.parse.urlparse(raw)
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("t.me", "telegram.me", "www.t.me", "www.telegram.me"):
+        return None
+    parts = [p for p in (parsed.path or "").split("/") if p]
+    if not parts:
+        return None
+    bot_username = parts[0].lstrip("@").strip()
+    if not bot_username:
+        return None
+    short_name = parts[1].strip() if len(parts) >= 2 else ""
+
+    qs = urllib.parse.parse_qs(parsed.query or "", keep_blank_values=False)
+    startapp_vals = qs.get("startapp") or []
+    start_vals = qs.get("start") or []
+
+    if startapp_vals and startapp_vals[0].strip():
+        sp = startapp_vals[0].strip()
+        if len(sp) > 512 or any(ch.isspace() for ch in sp):
+            return None
+        if short_name:
+            return {
+                "mode": "named_app",
+                "bot": bot_username,
+                "short_name": short_name,
+                "start_param": sp,
+                "url": raw,
+            }
+        return {
+            "mode": "main_app",
+            "bot": bot_username,
+            "start_param": sp,
+            "url": raw,
+        }
+
+    if start_vals and start_vals[0].strip():
+        sp = start_vals[0].strip()
+        if len(sp) > 512 or any(ch.isspace() for ch in sp):
+            return None
+        return {
+            "mode": "bot_start",
+            "bot": bot_username,
+            "start_param": sp,
+            "url": raw,
+        }
+
+    return None
+
+
+def normalize_eligibility_snapshot(
+    raw: Any,
+    checked_at: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Normalizes either a live GET /api/eligibility payload or an already-cached
+    config.json eligibility dict into a consistent non-secret snapshot.
+    """
+    if not isinstance(raw, dict) or not raw:
+        return None
+    if not any(
+        k in raw
+        for k in ("eligible", "real", "wallet", "days", "daysNeed", "days_need", "friends", "friendsNeed", "friends_need")
+    ):
+        return None
+
+    days_need_raw = raw.get("daysNeed") if raw.get("daysNeed") is not None else raw.get("days_need")
+    friends_need_raw = raw.get("friendsNeed") if raw.get("friendsNeed") is not None else raw.get("friends_need")
+    days_need = _parse_int_field(days_need_raw)
+    friends_need = _parse_int_field(friends_need_raw)
+    days = _parse_int_field(raw.get("days"))
+    friends = _parse_int_field(raw.get("friends"))
+    window = _parse_int_field(raw.get("window"))
+    ts_val = checked_at if checked_at is not None else raw.get("checked_at")
+    try:
+        ts_int = int(float(ts_val)) if ts_val is not None else int(time.time())
+    except (TypeError, ValueError):
+        ts_int = int(time.time())
+
+    return {
+        "eligible": bool(raw.get("eligible")),
+        "real": bool(raw.get("real")),
+        "wallet": bool(raw.get("wallet")),
+        "days": max(0, days if days is not None else 0),
+        "days_need": max(1, days_need if days_need is not None else 5),
+        "window": max(1, window if window is not None else 30),
+        "friends": max(0, friends if friends is not None else 0),
+        "friends_need": max(0, friends_need if friends_need is not None else 1),
+        "checked_at": ts_int,
+    }
+
+
+def format_eligibility_summary(
+    elig: Any,
+    friends_waiting: int = 0,
+    pending_referrals: int = 0,
+    short: bool = False,
+) -> str:
+    """Formats normalized eligibility state concisely for Telegram Hub and CLI."""
+    snap = normalize_eligibility_snapshot(elig)
+    if not snap:
+        return "" if short else "Not checked yet"
+
+    days = snap["days"]
+    days_need = snap["days_need"]
+    friends = snap["friends"]
+    friends_need = snap["friends_need"]
+
+    if snap["eligible"]:
+        if short:
+            return "✅"
+        return f"✅ Eligible ({days}/{days_need}d · {friends}/{friends_need} friend)"
+
+    if short:
+        if not snap["real"]:
+            return "⏳"
+        if not snap["wallet"]:
+            return "💎0"
+        if friends < friends_need:
+            return f"👥{friends}/{friends_need}"
+        if days < days_need:
+            return f"📅{days}/{days_need}"
+        return "⏳"
+
+    missing: list[str] = []
+    if not snap["real"]:
+        missing.append("Check")
+    if not snap["wallet"]:
+        missing.append("Wallet")
+    if friends < friends_need:
+        in_flight = max(int(friends_waiting or 0), int(pending_referrals or 0))
+        f_txt = f"{friends}/{friends_need} friend"
+        if in_flight > 0:
+            f_txt += f" ({in_flight} pending)"
+        missing.append(f_txt)
+    if days < days_need:
+        missing.append(f"{days}/{days_need}d")
+    if not missing:
+        return "⏳ Pending verification"
+    return "⏳ Needs: " + " · ".join(missing)
+
+
+def collect_existing_tg_ids(
+    config: Dict[str, Any],
+    exclude_idx: Optional[int] = None,
+) -> set[int]:
+    """Returns all Telegram user IDs currently configured in config['accounts']."""
+    ids: set[int] = set()
+    for i, acc in enumerate(config.get("accounts") or []):
+        if exclude_idx is not None and i == exclude_idx:
+            continue
+        if not isinstance(acc, dict):
+            continue
+        uid = extract_tg_user_id(acc.get("init_data", ""))
+        if uid is None:
+            raw_uid = (acc.get("telethon") or {}).get("tg_id")
+            uid = _parse_int_field(raw_uid)
+        if uid is not None:
+            ids.add(int(uid))
+    return ids
+
+
+def prune_pending_referrals(
+    acc: Dict[str, Any],
+    now_ts: Optional[float] = None,
+    ttl_seconds: float = PENDING_REFERRAL_TTL_SECONDS,
+) -> bool:
+    """
+    Removes expired (>48h) or already-converted pending referral slots from acc['referral'].
+    Returns True if the pending list changed.
+    """
+    if not isinstance(acc, dict):
+        return False
+    ref = acc.get("referral")
+    if not isinstance(ref, dict):
+        return False
+    pending = ref.get("pending_referees")
+    if not isinstance(pending, list) or not pending:
+        return False
+
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    elig = normalize_eligibility_snapshot(acc.get("eligibility"))
+    confirmed_friends = max(
+        _parse_int_field(ref.get("friends_count")) or 0,
+        elig["friends"] if elig else 0,
+    )
+    friends_need = elig["friends_need"] if elig else (_parse_int_field(ref.get("friends_need")) or 1)
+    if elig and elig["eligible"]:
+        ref["pending_referees"] = []
+        return True
+    if friends_need > 0 and confirmed_friends >= friends_need:
+        ref["pending_referees"] = []
+        return True
+
+    kept: list[Dict[str, Any]] = []
+    for item in pending:
+        if not isinstance(item, dict):
+            continue
+        created = _parse_float_field(item.get("created_at"))
+        if created is None or (ref_now - created) > ttl_seconds:
+            continue
+        baseline = _parse_int_field(item.get("baseline_friends"))
+        if baseline is not None and confirmed_friends > baseline:
+            # At least one pending referral after this baseline converted to a confirmed friend.
+            continue
+        kept.append(item)
+
+    if len(kept) != len(pending):
+        ref["pending_referees"] = kept
+        return True
+    return False
+
+
+def record_pending_referral(
+    config: Dict[str, Any],
+    referrer_idx: int,
+    referee_tg_id: Optional[int],
+    referee_name: str,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """
+    Reserves an in-flight referral slot on accounts[referrer_idx] so back-to-back
+    onboarding does not waste multiple new accounts on one referrer before spin+tasks finish.
+    """
+    accounts = config.get("accounts") or []
+    if not isinstance(referrer_idx, int) or not (0 <= referrer_idx < len(accounts)):
+        return False
+    acc = accounts[referrer_idx]
+    if not isinstance(acc, dict):
+        return False
+    ref_now = int(time.time() if now_ts is None else now_ts)
+    prune_pending_referrals(acc, now_ts=ref_now)
+    ref = acc.setdefault("referral", {})
+    elig = normalize_eligibility_snapshot(acc.get("eligibility"))
+    baseline = max(
+        _parse_int_field(ref.get("friends_count")) or 0,
+        elig["friends"] if elig else 0,
+    )
+    pending = ref.setdefault("pending_referees", [])
+    if not isinstance(pending, list):
+        pending = []
+        ref["pending_referees"] = pending
+
+    if referee_tg_id is not None:
+        for existing in pending:
+            if isinstance(existing, dict) and existing.get("tg_id") == int(referee_tg_id):
+                existing["created_at"] = ref_now
+                existing["name"] = referee_name
+                return True
+
+    pending.append({
+        "tg_id": int(referee_tg_id) if referee_tg_id is not None else None,
+        "name": str(referee_name or "New Account"),
+        "created_at": ref_now,
+        "baseline_friends": baseline,
+    })
+    return True
+
+
+def get_referrer_candidates(
+    config: Dict[str, Any],
+    summaries: Optional[Dict[str, Any]] = None,
+    now_ts: Optional[float] = None,
+) -> Tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
+    """
+    Returns (needy_candidates, all_invite_candidates) among enabled accounts that have
+    a cached, valid My Age invite URL.
+    needy_candidates excludes accounts that are already eligible or already have enough
+    confirmed + pending friends to satisfy friends_need, and prioritizes established
+    accounts (not recently referred, wallet connected, highest active days) first.
+    """
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    accounts = config.get("accounts") or []
+    needy: list[Dict[str, Any]] = []
+    all_valid: list[Dict[str, Any]] = []
+
+    for idx, acc in enumerate(accounts):
+        if not isinstance(acc, dict) or not acc.get("enabled", True):
+            continue
+        ref = acc.get("referral") if isinstance(acc.get("referral"), dict) else {}
+        summary = (summaries or {}).get(acc.get("name", ""), {})
+        if not isinstance(summary, dict):
+            summary = {}
+
+        invite_url = ref.get("invite_url") or summary.get("invite_url")
+        parsed_inv = parse_myage_invite_link(invite_url)
+        if not parsed_inv:
+            continue
+
+        # Work on a shallow copy for read-only pruning calculation without mutating caller unexpectedly
+        acc_copy = {
+            "eligibility": acc.get("eligibility") or summary.get("eligibility"),
+            "referral": {
+                **ref,
+                "pending_referees": list(ref.get("pending_referees") or []),
+            },
+        }
+        prune_pending_referrals(acc_copy, now_ts=ref_now)
+        active_pending = acc_copy["referral"]["pending_referees"]
+
+        elig = normalize_eligibility_snapshot(acc_copy.get("eligibility"))
+        friends_need = elig["friends_need"] if elig else (_parse_int_field(ref.get("friends_need")) or 1)
+        friends_confirmed = max(
+            _parse_int_field(ref.get("friends_count")) or 0,
+            elig["friends"] if elig else 0,
+        )
+        friends_waiting = max(
+            _parse_int_field(ref.get("friends_waiting")) or 0,
+            _parse_int_field(summary.get("friends_waiting")) or 0,
+        )
+        pending_count = max(len(active_pending), friends_waiting)
+        effective_friends = friends_confirmed + pending_count
+        is_eligible = bool(elig and elig["eligible"])
+        days = elig["days"] if elig else 0
+        days_need = elig["days_need"] if elig else 5
+        wallet_ok = bool(
+            (elig and elig["wallet"])
+            or (acc.get("wallet") or {}).get("connected")
+            or (acc.get("wallet") or {}).get("address")
+            or summary.get("wallet")
+        )
+        referred_at = _parse_float_field(ref.get("referred_at"))
+        recently_referred = bool(
+            referred_at is not None and (ref_now - referred_at) < RECENT_REFERRAL_CHAIN_GUARD_SECONDS
+        )
+        uid = extract_tg_user_id(acc.get("init_data", "")) or _parse_int_field((acc.get("telethon") or {}).get("tg_id"))
+        http_host, http_subnet = extract_proxy_host_and_subnet(acc.get("proxy"))
+        needs_friend = (not is_eligible) and (friends_need > 0) and (effective_friends < friends_need)
+
+        cand = {
+            "idx": idx,
+            "name": acc.get("name", f"Account #{idx + 1}"),
+            "tg_id": uid,
+            "invite_url": parsed_inv["url"],
+            "parsed_invite": parsed_inv,
+            "eligible": is_eligible,
+            "friends": friends_confirmed,
+            "friends_need": friends_need,
+            "friends_waiting": friends_waiting,
+            "pending_count": len(active_pending),
+            "effective_friends": effective_friends,
+            "days": days,
+            "days_need": days_need,
+            "wallet_ok": wallet_ok,
+            "http_host": http_host,
+            "http_subnet": http_subnet,
+            "needs_friend": needs_friend,
+            "recently_referred": recently_referred,
+        }
+        all_valid.append(cand)
+        if needs_friend:
+            needy.append(cand)
+
+    def _sort_key(c: Dict[str, Any]) -> Tuple[int, int, int, int, int]:
+        return (
+            1 if c["recently_referred"] else 0,
+            0 if c["wallet_ok"] else 1,
+            -int(c["days"]),
+            int(c["effective_friends"]),
+            int(c["idx"]),
+        )
+
+    needy.sort(key=_sort_key)
+    all_valid.sort(key=lambda c: (0 if c["needs_friend"] else 1, *_sort_key(c)))
+    return needy, all_valid
+
+
+def get_needy_referrer_candidates(
+    config: Dict[str, Any],
+    summaries: Optional[Dict[str, Any]] = None,
+    now_ts: Optional[float] = None,
+) -> list[Dict[str, Any]]:
+    """Convenience wrapper returning prioritized needy referrer candidates only."""
+    needy, _ = get_referrer_candidates(config, summaries=summaries, now_ts=now_ts)
+    return needy
+
+
+def has_distinct_proxy_available(
+    config: Dict[str, Any],
+    avoid_hosts: Optional[set[str]] = None,
+    avoid_subnets: Optional[set[str]] = None,
+    pool_path: str = "proxies.txt",
+    cooldown_file: Optional[str] = "sessions/cooldowns.json",
+) -> Tuple[bool, Optional[str]]:
+    """
+    Checks whether proxies.txt has at least one healthy proxy whose host and /24 subnet
+    are distinct from avoid_hosts / avoid_subnets (e.g. a referrer's HTTP proxy).
+    Returns (is_distinct, candidate_proxy_url_or_None).
+    """
+    picked = pick_unused_proxy(
+        config,
+        pool_path=pool_path,
+        cooldown_file=cooldown_file,
+        avoid_hosts=avoid_hosts,
+        avoid_subnets=avoid_subnets,
+    )
+    if not picked:
+        return False, None
+    host, subnet = extract_proxy_host_and_subnet(picked)
+    norm_hosts = {str(h).strip().lower() for h in (avoid_hosts or set()) if h}
+    norm_subnets = {str(s).strip().lower() for s in (avoid_subnets or set()) if s}
+    if host and host in norm_hosts:
+        return False, picked
+    if subnet and subnet in norm_subnets:
+        return False, picked
+    return True, picked
+

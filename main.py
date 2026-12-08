@@ -37,12 +37,16 @@ from core.telegram_hub import TelegramHub
 from core.wallet import has_ton_wallet_support, short_wallet_address
 from core.utils import (
     account_key_for_config,
+    as_dict,
     atomic_write_json,
     clear_account_auth_cooldowns,
+    collect_existing_tg_ids,
     default_config,
     extract_proxy_host_and_subnet,
     extract_tg_user_id,
+    format_eligibility_summary,
     get_cooldown_entry,
+    get_referrer_candidates,
     init_data_age_seconds,
     is_in_cooldown,
     load_env_file,
@@ -51,8 +55,10 @@ from core.utils import (
     merge_config_defaults,
     normalize_phone,
     normalize_proxy_url,
+    parse_myage_invite_link,
     pick_unused_proxy,
     rebalance_account_proxies,
+    record_pending_referral,
     resolve_bot_creds,
     resolve_routine_interval,
     update_env_values,
@@ -818,6 +824,47 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
             )
             continue
 
+        # Optional auto-referral selection for brand-new accounts (never applied to existing accounts)
+        selected_referrer: Optional[Dict[str, Any]] = None
+        existing_tg_ids = collect_existing_tg_ids(cfg)
+        if link_idx is None:
+            needy_refs, all_refs = get_referrer_candidates(cfg)
+            if needy_refs:
+                top_ref = needy_refs[0]
+                print(
+                    "\nReferral target for this brand-new account:\n"
+                    f"  [1] Auto-Refer -> {top_ref['name']} ({top_ref['friends']}/{top_ref['friends_need']} friend, "
+                    f"{top_ref['days']}/{top_ref['days_need']}d) (default)\n"
+                    "  [2] Pick another existing account\n"
+                    "  [3] Direct (no referral)"
+                )
+                ref_choice = (await _prompt_line("Referral [1/2/3] (default 1): ")) or "1"
+                if ref_choice == "1":
+                    selected_referrer = top_ref
+                elif ref_choice == "2":
+                    for r_pos, cand in enumerate(all_refs, start=1):
+                        need_tag = "needs friend" if cand["needs_friend"] else "covered/eligible"
+                        print(f"    ({r_pos}) {cand['name']} [{cand['friends']}/{cand['friends_need']} friend · {need_tag}]")
+                    pick_raw = await _prompt_line(f"Select referrer [1-{len(all_refs)}] (Enter for none): ")
+                    if pick_raw.isdigit() and 1 <= int(pick_raw) <= len(all_refs):
+                        selected_referrer = all_refs[int(pick_raw) - 1]
+            elif all_refs:
+                print(
+                    "\nReferral target (all existing accounts are already eligible or have pending referrals):\n"
+                    "  [1] Direct (no referral) (default)\n"
+                    "  [2] Pick an existing account anyway"
+                )
+                ref_choice = (await _prompt_line("Referral [1/2] (default 1): ")) or "1"
+                if ref_choice == "2":
+                    for r_pos, cand in enumerate(all_refs, start=1):
+                        print(f"    ({r_pos}) {cand['name']} [{cand['friends']}/{cand['friends_need']} friend]")
+                    pick_raw = await _prompt_line(f"Select referrer [1-{len(all_refs)}] (Enter for none): ")
+                    if pick_raw.isdigit() and 1 <= int(pick_raw) <= len(all_refs):
+                        selected_referrer = all_refs[int(pick_raw) - 1]
+
+        ref_invite_url = selected_referrer["invite_url"] if selected_referrer else None
+        ref_tg_id = selected_referrer["tg_id"] if selected_referrer else None
+
         # Method choice: QR Code vs Phone+OTP vs StringSession Import
         def_method = "2" if platform == "android" else "1"
         print(
@@ -862,6 +909,9 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
                 platform=platform,
                 device_profile=pinned_device,
                 keep_connected=True,
+                invite_url=ref_invite_url,
+                existing_tg_ids=existing_tg_ids if ref_invite_url else None,
+                referrer_tg_id=ref_tg_id,
             )
             try:
                 try:
@@ -922,6 +972,9 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
                     proxy_url=chosen_mtproto_proxy if use_tg_proxy else None,
                     platform=platform,
                     device_profile=pinned_device,
+                    invite_url=ref_invite_url,
+                    existing_tg_ids=existing_tg_ids if ref_invite_url else None,
+                    referrer_tg_id=ref_tg_id,
                 )
             except Exception as imp_err:
                 print(f"❌ StringSession import failed: {imp_err}")
@@ -935,6 +988,9 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
                 platform=platform,
                 seed=dev_seed,
                 device_profile=pinned_device,
+                invite_url=ref_invite_url,
+                existing_tg_ids=existing_tg_ids if ref_invite_url else None,
+                referrer_tg_id=ref_tg_id,
             )
 
             def _show_qr(url: str, attempt: int) -> None:
@@ -999,6 +1055,22 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
         )
         auto_assign_http = (matched_slot is None) or (not existing_http_proxy and not existing_locked_direct)
 
+        was_new_slot = matched_slot is None
+        avoid_ref_hosts = (
+            {selected_referrer["http_host"]}
+            if (was_new_slot and selected_referrer and selected_referrer.get("http_host"))
+            else None
+        )
+        avoid_ref_subnets = (
+            {selected_referrer["http_subnet"]}
+            if (was_new_slot and selected_referrer and selected_referrer.get("http_subnet"))
+            else None
+        )
+        if was_new_slot and http_proxy_arg and (avoid_ref_hosts or avoid_ref_subnets):
+            cand_h, cand_s = extract_proxy_host_and_subnet(http_proxy_arg)
+            if (avoid_ref_hosts and cand_h in avoid_ref_hosts) or (avoid_ref_subnets and cand_s in avoid_ref_subnets):
+                http_proxy_arg = None
+
         saved_idx = upsert_account_record(
             cfg,
             name=res.get("tg_name") or expected_phone or "Account",
@@ -1020,11 +1092,69 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
                 "login_method": res.get("login_method"),
                 "linked_at": res.get("linked_at"),
             },
+            avoid_proxy_hosts=avoid_ref_hosts,
+            avoid_proxy_subnets=avoid_ref_subnets,
         )
         if pinned_ua and 0 <= saved_idx < len(cfg["accounts"]):
             cfg["accounts"][saved_idx]["user_agent"] = pinned_ua
         atomic_write_json(CONFIG_FILE, cfg)
         saved_acc = cfg["accounts"][saved_idx]
+
+        # Lightweight first POST /api/session handshake for new accounts to lock in referral attribution
+        ref_summary_line = ""
+        if was_new_slot and res.get("init_data"):
+            from core.api import MyAgeAPI
+
+            hs_client = MyAgeClient(
+                init_data=res["init_data"],
+                platform=saved_acc.get("platform", target_platform),
+                proxy=normalize_proxy_url(saved_acc.get("proxy")),
+                user_agent=saved_acc.get("user_agent"),
+            )
+            try:
+                s_resp = as_dict(await MyAgeAPI(hs_client).get_session())
+                ref_now = dict(as_dict(saved_acc.get("referral")))
+                parsed_own = parse_myage_invite_link(s_resp.get("invite"))
+                if parsed_own:
+                    ref_now["invite_url"] = parsed_own["url"]
+                fr_obj = as_dict(s_resp.get("friends"))
+                if "count" in fr_obj:
+                    ref_now["friends_count"] = int(fr_obj.get("count") or 0)
+                if "waiting" in fr_obj:
+                    ref_now["friends_waiting"] = int(fr_obj.get("waiting") or 0)
+
+                welcome_claimed = bool(as_dict(s_resp.get("welcome")).get("claimed"))
+                if selected_referrer:
+                    ref_name = selected_referrer["name"]
+                    blocked_reason = res.get("referral_blocked_reason")
+                    if blocked_reason:
+                        ref_summary_line = f"   🛡️ Referral skipped ({blocked_reason}) — opened direct WebView."
+                    elif welcome_claimed:
+                        ref_summary_line = (
+                            f"   ℹ️ Account already used My Age previously — referrer slot kept open for {ref_name}."
+                        )
+                    elif res.get("referral_param_embedded"):
+                        ref_now["referred_by_tg_id"] = selected_referrer.get("tg_id")
+                        ref_now["referred_by_name"] = ref_name
+                        ref_now["referred_at"] = int(time.time())
+                        ref_slot = selected_referrer["idx"]
+                        if 0 <= ref_slot < len(cfg["accounts"]) and ref_slot != saved_idx:
+                            record_pending_referral(cfg, ref_slot, res.get("tg_id"), saved_acc.get("name", "Account"))
+                        ref_summary_line = (
+                            f"   🤝 Referred by {ref_name} (locks in after 1 spin + task on first cycle)."
+                        )
+                    else:
+                        ref_summary_line = (
+                            f"   ⚠️ Telegram did not embed start_param in initData — referrer slot kept open for {ref_name}."
+                        )
+                if ref_now:
+                    saved_acc["referral"] = ref_now
+                    atomic_write_json(CONFIG_FILE, cfg)
+            except Exception as hs_err:
+                log.debug(f"Post-login My Age handshake note: {hs_err}")
+            finally:
+                await hs_client.close()
+
         clear_account_auth_cooldowns(
             account_key_for_config(saved_acc),
             cooldown_file=COOLDOWN_FILE,
@@ -1043,6 +1173,8 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
             f"Method: {res.get('login_method', 'qr')} | Device: {dev_lbl} | "
             f"TG: {tg_host} | Fresh initData: {init_status}"
         )
+        if ref_summary_line:
+            print(ref_summary_line)
 
     if not ask_start_at_end:
         return True
@@ -1304,12 +1436,22 @@ def run_doctor(config: Dict[str, Any]) -> Dict[str, int]:
 
         status_tag = "Disabled" if not is_enabled else ("Revoked" if revoked else ("Active" if has_sess else "No-TG"))
         dev_txt = f"{dev['device_model']} / {dev['app_version']}" if dev else "Unpinned"
+        ref_meta = as_dict(acc.get("referral"))
+        elig_lbl = format_eligibility_summary(
+            acc.get("eligibility"),
+            friends_waiting=int(ref_meta.get("friends_waiting") or 0),
+            pending_referrals=len(ref_meta.get("pending_referees") or []) if isinstance(ref_meta.get("pending_referees"), list) else 0,
+            short=False,
+        )
+        inv_cached = "cached" if parse_myage_invite_link(ref_meta.get("invite_url")) else "pending"
+        ref_by_tail = f" | Referred by: {ref_meta['referred_by_name']}" if ref_meta.get("referred_by_name") else ""
         print(f"  [{idx}] {name} [{status_tag}]")
         print(f"      HTTP: {http_host} | MTProto: {mt_host} | initData: {ttl_lbl}")
         print(
             f"      Device: {dev_txt} | bot_peer: {'cached' if has_peer else 'pending'} | "
             f"SQLite: {'ready' if has_sql else 'will-hydrate'}"
         )
+        print(f"      $AGE Eligibility: {elig_lbl} | Invite: {inv_cached}{ref_by_tail}")
         for note in acc_issues:
             print(f"      -> {note}")
 
@@ -1326,8 +1468,38 @@ def run_doctor(config: Dict[str, Any]) -> Dict[str, int]:
                 print(f"  ⚠️ Shared {label} '{val}': {owners}")
                 warnings += 1
                 collision_found = True
+
+    # Referral IP /24 subnet isolation audit
+    by_uid: Dict[int, Dict[str, Any]] = {}
+    for acc in accounts:
+        raw_uid = extract_tg_user_id(acc.get("init_data", "")) or (acc.get("telethon") or {}).get("tg_id")
+        try:
+            if raw_uid is not None and not isinstance(raw_uid, bool):
+                by_uid[int(raw_uid)] = acc
+        except (TypeError, ValueError):
+            continue
+    for acc in enabled:
+        ref_meta = as_dict(acc.get("referral"))
+        raw_ref_uid = ref_meta.get("referred_by_tg_id")
+        try:
+            ref_uid = int(raw_ref_uid) if (raw_ref_uid is not None and not isinstance(raw_ref_uid, bool)) else None
+        except (TypeError, ValueError):
+            ref_uid = None
+        if ref_uid is None or ref_uid not in by_uid:
+            continue
+        parent_acc = by_uid[ref_uid]
+        c_host, c_sub = extract_proxy_host_and_subnet(acc.get("proxy"))
+        p_host, p_sub = extract_proxy_host_and_subnet(parent_acc.get("proxy"))
+        if (c_host and p_host and c_host == p_host) or (c_sub and p_sub and c_sub == p_sub):
+            print(
+                f"  ⚠️ Referral subnet overlap: '{acc.get('name')}' ({c_host}) shares /24 subnet "
+                f"with referrer '{parent_acc.get('name')}' ({p_host}) — assign a distinct proxy!"
+            )
+            warnings += 1
+            collision_found = True
+
     if not collision_found:
-        print("  ✅ Zero HTTP, MTProto, device_model, or User-Agent collisions detected.")
+        print("  ✅ Zero HTTP, MTProto, referral-subnet, device_model, or User-Agent collisions detected.")
 
     print(f"\nSummary: {critical} critical | {warnings} warning(s) | {ok_count} check(s) healthy")
     print("=" * 56)

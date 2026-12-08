@@ -23,13 +23,17 @@ from core.utils import (
     extract_proxy_host_and_subnet,
     extract_tg_user_id,
     format_duration_short,
+    format_eligibility_summary,
     get_cooldown_entry,
     init_data_age_seconds,
     inspect_vault_state,
     is_in_cooldown,
     mark_proxy_bad,
+    normalize_eligibility_snapshot,
     normalize_proxy_url,
+    parse_myage_invite_link,
     pick_unused_proxy,
+    prune_pending_referrals,
     set_cooldown,
 )
 from core.wallet import (
@@ -82,6 +86,7 @@ class AccountWorker:
         self.auto_bio = self.settings.get("auto_bio", True)
         self.auto_join_channels = self.settings.get("auto_join_channels", False)
         self.auto_wallet = self.settings.get("auto_wallet", True)
+        self.auto_eligibility = self.settings.get("auto_eligibility", True)
         self.boss_min_charges = self.settings.get("boss_min_charges", 10)
         self.auto_tower = self.settings.get("auto_tower", False)
         self.tower_stake = self.settings.get("tower_stake", 1000)
@@ -1033,6 +1038,174 @@ class AccountWorker:
         if res.get("status") == "connected":
             stats["wallet_connected"] = True
 
+    def _sync_referral_from_session(self, session_resp: Dict[str, Any]) -> Dict[str, Any]:
+        """Caches non-secret S.invite and S.friends counts from /api/session into config.json."""
+        sess = as_dict(session_resp)
+        parsed_inv = parse_myage_invite_link(sess.get("invite"))
+        invite_url = parsed_inv["url"] if parsed_inv else None
+
+        friends_obj = as_dict(sess.get("friends"))
+        elig_bars = as_dict(sess.get("elig"))
+
+        def _safe_int(val: Any, default: int = 0) -> int:
+            if isinstance(val, bool) or val is None:
+                return default
+            if isinstance(val, list):
+                return len(val)
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return default
+
+        cur_ref = dict(as_dict(self.config.get("referral")))
+        old_count = _safe_int(cur_ref.get("friends_count"), 0)
+        new_count = _safe_int(friends_obj.get("count"), old_count) if "count" in friends_obj else old_count
+        new_waiting = (
+            _safe_int(friends_obj.get("waiting"), _safe_int(cur_ref.get("friends_waiting"), 0))
+            if "waiting" in friends_obj
+            else _safe_int(cur_ref.get("friends_waiting"), 0)
+        )
+        friends_need = elig_bars.get("friends")
+
+        changed = False
+        if invite_url and cur_ref.get("invite_url") != invite_url:
+            cur_ref["invite_url"] = invite_url
+            changed = True
+        if "count" in friends_obj and cur_ref.get("friends_count") != new_count:
+            cur_ref["friends_count"] = new_count
+            changed = True
+        if "waiting" in friends_obj and cur_ref.get("friends_waiting") != new_waiting:
+            cur_ref["friends_waiting"] = new_waiting
+            changed = True
+        if isinstance(friends_need, int) and not isinstance(friends_need, bool) and cur_ref.get("friends_need") != friends_need:
+            cur_ref["friends_need"] = friends_need
+            changed = True
+
+        self.config["referral"] = cur_ref
+        pruned_local = prune_pending_referrals(self.config)
+        if changed or pruned_local:
+            ref_snapshot = dict(self.config["referral"])
+
+            def _apply_ref(acc: Dict[str, Any]) -> None:
+                existing_ref = dict(as_dict(acc.get("referral")))
+                for k in ("invite_url", "friends_count", "friends_waiting", "friends_need"):
+                    if k in ref_snapshot and ref_snapshot[k] is not None:
+                        existing_ref[k] = ref_snapshot[k]
+                acc["referral"] = existing_ref
+                prune_pending_referrals(acc)
+
+            self._update_config_account(_apply_ref, label="referral metadata")
+
+        return {
+            "invite_url": (self.config.get("referral") or {}).get("invite_url"),
+            "friends_count": new_count,
+            "friends_waiting": new_waiting,
+            "friends_changed": new_count != old_count,
+        }
+
+    def _persist_eligibility(self, snap: Dict[str, Any]) -> None:
+        """Persists normalized GET /api/eligibility snapshot into config.json."""
+        self.config["eligibility"] = dict(snap)
+        prune_pending_referrals(self.config)
+
+        def _apply_elig(acc: Dict[str, Any]) -> None:
+            acc["eligibility"] = dict(snap)
+            ref = dict(as_dict(acc.get("referral")))
+            if snap.get("friends") is not None:
+                ref["friends_count"] = max(int(ref.get("friends_count") or 0), int(snap["friends"]))
+            if snap.get("friends_need") is not None:
+                ref["friends_need"] = int(snap["friends_need"])
+            if ref:
+                acc["referral"] = ref
+            prune_pending_referrals(acc)
+
+        self._update_config_account(_apply_elig, label="eligibility snapshot")
+
+    async def check_eligibility_now(self, quiet: bool = False) -> Dict[str, Any]:
+        """On-demand live GET /api/eligibility check (used by Hub button and worker)."""
+        session_resp, err = await self._load_session_with_refresh()
+        if session_resp is None:
+            return {"success": False, "error": err or "Session error"}
+        ref_sync = self._sync_referral_from_session(session_resp)
+        if not session_resp.get("elig"):
+            return {
+                "success": False,
+                "error": "Eligibility check is not active on My Age right now.",
+                "invite_url": ref_sync.get("invite_url"),
+            }
+        try:
+            raw = as_dict(await self.api.get_eligibility(quiet=quiet))
+            snap = normalize_eligibility_snapshot(raw)
+            if not snap:
+                return {"success": False, "error": "Empty eligibility response"}
+            self._persist_eligibility(snap)
+            return {
+                "success": True,
+                "eligibility": snap,
+                "invite_url": ref_sync.get("invite_url"),
+                "friends_waiting": ref_sync.get("friends_waiting", 0),
+            }
+        except MyAgeAPIError as e:
+            return {"success": False, "error": str(e)}
+
+    async def _run_eligibility_check(
+        self,
+        session_resp: Dict[str, Any],
+        stats: Dict[str, Any],
+        milestone_changed: bool = False,
+    ) -> None:
+        """
+        Throttled GET /api/eligibility poller:
+        - First check: GET /api/eligibility
+        - Ineligible: quiet (?q=1) re-check every 6h or right after a milestone
+          (wallet connected, daily/welcome claimed, or friend count changed)
+        - Already eligible: quiet (?q=1) re-verify at most once every 24h
+        """
+        cached = normalize_eligibility_snapshot(self.config.get("eligibility"))
+        if cached:
+            stats["eligibility"] = cached
+
+        if not self.auto_eligibility or not session_resp.get("elig"):
+            return
+
+        now_ts = time.time()
+        should_fetch = False
+        use_quiet = False
+        if cached is None:
+            should_fetch = True
+            use_quiet = False
+        elif cached["eligible"]:
+            if (now_ts - cached["checked_at"]) >= 24 * 3600:
+                should_fetch = True
+                use_quiet = True
+        else:
+            if milestone_changed or (now_ts - cached["checked_at"]) >= 6 * 3600:
+                should_fetch = True
+                use_quiet = True
+
+        if not should_fetch:
+            return
+
+        try:
+            raw = as_dict(await self.api.get_eligibility(quiet=use_quiet))
+            snap = normalize_eligibility_snapshot(raw, checked_at=now_ts)
+            if not snap:
+                return
+            was_eligible = bool(cached and cached.get("eligible"))
+            self._persist_eligibility(snap)
+            stats["eligibility"] = snap
+            stats["friends_count"] = max(int(stats.get("friends_count") or 0), snap["friends"])
+            if snap["eligible"] and not was_eligible:
+                log.info(f"[{self.name}] 🎉 Account is now ELIGIBLE for $AGE! ({format_eligibility_summary(snap)})")
+            elif cached is None or (
+                cached.get("friends") != snap["friends"]
+                or cached.get("days") != snap["days"]
+                or cached.get("wallet") != snap["wallet"]
+            ):
+                log.info(f"[{self.name}] 🎯 $AGE Eligibility: {format_eligibility_summary(snap, friends_waiting=stats.get('friends_waiting', 0))}")
+        except MyAgeAPIError as e:
+            log.debug(f"[{self.name}] Eligibility check note: {e}")
+
     async def run_cycle(self) -> Dict[str, Any]:
         """
         Executes a complete routine cycle for this account with randomized task ordering.
@@ -1057,6 +1230,7 @@ class AccountWorker:
         hunt_raw = session_resp.get("hunt")
         hunt_state = as_dict(hunt_raw)
         v_state = inspect_vault_state(session_resp)
+        ref_sync = self._sync_referral_from_session(session_resp)
         stats = {
             "initial_points": initial_points,
             "points_diff": 0,
@@ -1082,15 +1256,21 @@ class AccountWorker:
             "achievements_claimed": 0,
             "wallet": user.get("wallet") or as_dict(self.config.get("wallet")).get("address"),
             "wallet_connected": False,
+            "invite_url": ref_sync.get("invite_url"),
+            "friends_count": ref_sync.get("friends_count", 0),
+            "friends_waiting": ref_sync.get("friends_waiting", 0),
+            "eligibility": normalize_eligibility_snapshot(self.config.get("eligibility")),
             "last_run_ts": None,
         }
 
         # 1. Welcome Bonus Check (one-time onboarding)
+        welcome_claimed = False
         welcome = as_dict(session_resp.get("welcome"))
         if welcome and not welcome.get("claimed"):
             try:
                 w_resp = as_dict(await self.api.claim_welcome())
                 if w_resp.get("welcome"):
+                    welcome_claimed = True
                     log.info(f"[{self.name}] 🎉 Welcome bonus claimed!")
             except Exception as e:
                 log.debug(f"[{self.name}] Welcome claim note: {e}")
@@ -1189,15 +1369,32 @@ class AccountWorker:
             )
         )
         current_points = initial_points
+        latest_session = session_resp
         if had_activity:
             try:
                 final_session = as_dict(await self.api.get_session())
+                if final_session:
+                    latest_session = final_session
+                    ref_sync2 = self._sync_referral_from_session(final_session)
+                    stats["invite_url"] = ref_sync2.get("invite_url") or stats.get("invite_url")
+                    stats["friends_count"] = ref_sync2.get("friends_count", stats.get("friends_count", 0))
+                    stats["friends_waiting"] = ref_sync2.get("friends_waiting", stats.get("friends_waiting", 0))
+                    if ref_sync2.get("friends_changed"):
+                        ref_sync["friends_changed"] = True
                 final_user = as_dict(final_session.get("user"))
                 pts = final_user.get("points")
                 if isinstance(pts, (int, float)):
                     current_points = int(pts)
             except Exception:
                 current_points = initial_points
+
+        milestone_changed = bool(
+            welcome_claimed
+            or stats.get("wallet_connected")
+            or (stats.get("daily_reward") or 0) > 0
+            or ref_sync.get("friends_changed")
+        )
+        await self._run_eligibility_check(latest_session, stats, milestone_changed=milestone_changed)
 
         diff = current_points - initial_points
         summary_parts = []

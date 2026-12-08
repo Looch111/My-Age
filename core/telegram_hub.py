@@ -29,20 +29,29 @@ from core.utils import (
     as_dict,
     atomic_write_json,
     clear_account_auth_cooldowns,
+    collect_existing_tg_ids,
     default_config,
     extract_init_data_from_url,
     extract_proxy_host_and_subnet,
     extract_tg_user_id,
     format_duration_short,
+    format_eligibility_summary,
     get_cooldown_entry,
+    get_referrer_candidates,
+    has_distinct_proxy_available,
     init_data_age_seconds,
     inspect_vault_state,
     is_in_cooldown,
+    load_mtproto_proxy_pool,
     load_proxy_pool,
+    normalize_eligibility_snapshot,
     normalize_phone,
     normalize_proxy_url,
+    parse_myage_invite_link,
     pick_unused_proxy,
+    prune_pending_referrals,
     rebalance_account_proxies,
+    record_pending_referral,
     set_cooldown,
     upsert_account_record,
 )
@@ -67,6 +76,10 @@ _SUMMARY_PERSIST_KEYS = (
     "chests_total",
     "boss_status",
     "wallet",
+    "eligibility",
+    "invite_url",
+    "friends_count",
+    "friends_waiting",
     "last_error",
     "last_run_ts",
 )
@@ -92,11 +105,18 @@ class TelegramHub:
         self._dashboard_lock = asyncio.Lock()
 
         self.dashboard_message_id: Optional[int] = None
-        self.active_view: str = "main"  # main | overview | settings | auth | logs | proxy | confirm_delete
+        self.active_view: str = "main"  # main | overview | settings | auth | logs | proxy | confirm_delete | add_account
         self.selected_account_idx: int = 0
         self.user_state: Optional[str] = None
         self.temp_prompt_id: Optional[int] = None
         self._pending_auth: Dict[str, Any] = {}
+        self._add_flow: Dict[str, Any] = {
+            "referrer_mode": "auto",  # auto | manual | none
+            "referrer_idx": None,
+            "platform": None,
+            "use_tg_proxy": None,
+        }
+        self._last_notice: Optional[str] = None
 
         self.is_running_cycle: bool = False
         self.cycle_progress: Optional[tuple[int, int]] = None
@@ -207,6 +227,10 @@ class TelegramHub:
                 "chests_total": int(chests_tot or 0),
                 "boss_status": st.get("boss_status") or "Standby",
                 "wallet": st.get("wallet"),
+                "eligibility": normalize_eligibility_snapshot(st.get("eligibility")),
+                "invite_url": st.get("invite_url"),
+                "friends_count": int(st.get("friends_count") or 0),
+                "friends_waiting": int(st.get("friends_waiting") or 0),
                 "last_error": None,
                 "last_run_ts": st.get("last_run_ts") or time.time(),
             }
@@ -229,6 +253,8 @@ class TelegramHub:
         hunt_raw = sess.get("hunt")
         hunt = as_dict(hunt_raw)
         boss = as_dict(sess.get("boss"))
+        friends_obj = as_dict(sess.get("friends"))
+        parsed_inv = parse_myage_invite_link(sess.get("invite"))
         v_state = inspect_vault_state(sess)
         self.record_account_result(
             account_name,
@@ -250,6 +276,9 @@ class TelegramHub:
                     "chests": sess.get("chests") if isinstance(sess.get("chests"), dict) else None,
                     "boss_status": "Live" if boss.get("status") == "live" else "Event Ended",
                     "wallet": u.get("wallet"),
+                    "invite_url": parsed_inv["url"] if parsed_inv else None,
+                    "friends_count": int(friends_obj.get("count") or 0),
+                    "friends_waiting": int(friends_obj.get("waiting") or 0),
                     "last_run_ts": time.time(),
                 },
             },
@@ -481,7 +510,7 @@ class TelegramHub:
 
         if not accounts:
             lines.append("⚠️ <i>No accounts configured yet.</i>\n")
-            lines.append("Tap <b>➕ Add / Update Account</b> below and paste your <code>initData</code> string (or WebApp URL).\n")
+            lines.append("Tap <b>➕ Add / Update Account</b> below to sign in via Phone + OTP, StringSession, or <code>initData</code>.\n")
         else:
             idx, acc = self._get_selected_account(config)
             acc_name = acc.get("name", f"Account #{idx + 1}")
@@ -549,11 +578,24 @@ class TelegramHub:
             wallet_raw = summary.get("wallet") or (acc.get("wallet") or {}).get("address")
             wallet_str = short_wallet_address(wallet_raw)
 
+            ref_meta = as_dict(acc.get("referral"))
+            elig_snap = summary.get("eligibility") or acc.get("eligibility")
+            waiting_cnt = max(int(summary.get("friends_waiting") or 0), int(ref_meta.get("friends_waiting") or 0))
+            pending_list = ref_meta.get("pending_referees")
+            pending_cnt = len(pending_list) if isinstance(pending_list, list) else 0
+            elig_str = format_eligibility_summary(
+                elig_snap,
+                friends_waiting=waiting_cnt,
+                pending_referrals=pending_cnt,
+                short=False,
+            )
+
             disabled_tag = " <i>(Disabled)</i>" if not acc.get("enabled", True) else ""
             lines.append(f"👤 <b>{safe_name}</b>" + (f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else "") + disabled_tag)
             lines.append(f"├ 💰 <b>Balance:</b> <code>{points_str}</code>")
             lines.append(f"├ 🔐 <b>Session:</b> {auth_str}")
             lines.append(f"├ 💎 <b>TON Wallet:</b> <code>{html.escape(wallet_str)}</code>")
+            lines.append(f"├ 🎯 <b>$AGE Eligibility:</b> {html.escape(elig_str)}")
             lines.append(f"├ 📅 <b>Daily Streak:</b> {streak_str}")
             lines.append(f"├ 🏦 <b>Vault Drip:</b> {vault_str}")
             lines.append(f"├ ⏳ <b>Hourglass Codes:</b> {codes_str}")
@@ -562,6 +604,9 @@ class TelegramHub:
             if summary.get("last_error"):
                 lines.append(f"├ ⚠️ <b>Last Error:</b> <code>{html.escape(summary['last_error'])}</code>")
             lines.append(f"└ 🌐 <b>Network:</b> {proxy_str}\n")
+
+        if self._last_notice:
+            lines.append(f"{self._last_notice}\n")
 
         lines.extend(self._render_hub_footer(accounts))
 
@@ -619,9 +664,14 @@ class TelegramHub:
                 d_i = int(s_i.get("points_diff") or 0)
                 d_txt = f" (+{d_i:,})" if d_i > 0 else (f" ({d_i:,})" if d_i < 0 else "")
                 v_short = self._format_vault_status(s_i, short=True)
+                e_short = format_eligibility_summary(
+                    s_i.get("eligibility") or acc_i.get("eligibility"),
+                    short=True,
+                )
+                e_part = f" · {e_short}" if e_short else ""
                 err_flag = " · ⚠️" if s_i.get("last_error") else ""
                 overview_rows.append(
-                    f"{marker} <b>{i + 1}. {short_i}</b> — <code>{pts_i:,}</code>{d_txt} · {v_short}{err_flag}"
+                    f"{marker} <b>{i + 1}. {short_i}</b> — <code>{pts_i:,}</code>{d_txt} · {v_short}{e_part}{err_flag}"
                 )
             elif s_i.get("last_error"):
                 overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — ⚠️ <i>Auth/Cycle error</i>")
@@ -694,6 +744,10 @@ class TelegramHub:
                 {"text": f"Auto-Join TG: {icon(s.get('auto_join_channels', False))}", "callback_data": "tog:auto_join_channels"},
             ],
             [
+                {"text": f"Eligibility Check: {icon(s.get('auto_eligibility', True))}", "callback_data": "tog:auto_eligibility"},
+                {"text": "🔍 Check Eligibility", "callback_data": "check_elig_now"},
+            ],
+            [
                 {"text": proxy_label, "callback_data": "view_proxy"},
                 {"text": "🔐 Auth & Session", "callback_data": "view_auth"},
             ],
@@ -750,6 +804,11 @@ class TelegramHub:
             else str(acc.get("platform", "tdesktop"))
         )
 
+        ref_meta = as_dict(acc.get("referral"))
+        inv_url = ref_meta.get("invite_url") or (self.account_summaries.get(acc.get("name", "")) or {}).get("invite_url")
+        inv_txt = "Cached ✅" if parse_myage_invite_link(inv_url) else "Not synced yet"
+        ref_by = ref_meta.get("referred_by_name")
+
         lines = [
             "🔐 <b>AUTH &amp; TELEGRAM SESSION</b>",
             f"👤 {acc_name}",
@@ -758,9 +817,16 @@ class TelegramHub:
             f"├ 🛰 <b>Telethon Session:</b> {tg_state}",
             f"├ 🔑 <b>WebApp initData:</b> {init_txt}",
             f"├ 💻 <b>Pinned Device:</b> <code>{dev_txt}</code>",
+            f"├ 🔗 <b>Invite Link:</b> {inv_txt}",
+        ]
+        if ref_by:
+            lines.append(f"├ 🤝 <b>Referred By:</b> <code>{html.escape(str(ref_by))}</code>")
+        lines.extend([
             f"├ 🛡️ <b>TG MTProto Route:</b> <code>{html.escape(str(mt_host))}</code>",
             f"└ 🌐 <b>HTTP App Proxy:</b> <code>{html.escape(str(http_host))}</code>\n",
-        ]
+        ])
+        if self._last_notice:
+            lines.append(f"{self._last_notice}\n")
         if has_sess and use_mt and mt_proxy and not has_telethon_proxy_backend():
             lines.append("⚠️ <i><code>python-socks</code> missing on host — proxied TG refresh paused until installed or switched to Direct.</i>\n")
         else:
@@ -851,6 +917,148 @@ class TelegramHub:
         ]
         return "\n".join(lines), keyboard
 
+    def _resolve_add_flow_state(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Computes resolved referrer, platform, TG route, and HTTP proxy isolation preview for Add Account view."""
+        needy, all_cands = get_referrer_candidates(config, summaries=self.account_summaries)
+        mode = self._add_flow.get("referrer_mode") or "auto"
+        ref_idx = self._add_flow.get("referrer_idx")
+
+        selected: Optional[Dict[str, Any]] = None
+        if mode == "none":
+            selected = None
+        elif mode == "manual" and ref_idx is not None:
+            for c in all_cands:
+                if c["idx"] == ref_idx:
+                    selected = c
+                    break
+            if selected is None:
+                mode = "auto"
+                self._add_flow["referrer_mode"] = "auto"
+                self._add_flow["referrer_idx"] = None
+                selected = needy[0] if needy else None
+        else:
+            selected = needy[0] if needy else None
+
+        platform = self._add_flow.get("platform") or resolve_default_telethon_platform(None)
+        tg_dedicated = load_proxy_pool("proxies_tg.txt")
+        use_tg_proxy = self._add_flow.get("use_tg_proxy")
+        if use_tg_proxy is None:
+            use_tg_proxy = bool(tg_dedicated)
+
+        avoid_hosts = {selected["http_host"]} if (selected and selected.get("http_host")) else set()
+        avoid_subnets = {selected["http_subnet"]} if (selected and selected.get("http_subnet")) else set()
+
+        mt_proxy: Optional[str] = None
+        if use_tg_proxy:
+            tg_pool_file = "proxies_tg.txt" if tg_dedicated else "proxies.txt"
+            mt_proxy = pick_unused_proxy(
+                config,
+                pool_path=tg_pool_file,
+                cooldown_file=self.COOLDOWN_FILE,
+                avoid_hosts=avoid_hosts,
+                avoid_subnets=avoid_subnets,
+            )
+            if not mt_proxy:
+                use_tg_proxy = False
+
+        http_pool = load_proxy_pool("proxies.txt")
+        distinct_http_ok, candidate_http = has_distinct_proxy_available(
+            config,
+            avoid_hosts=avoid_hosts,
+            avoid_subnets=avoid_subnets,
+            pool_path="proxies.txt",
+            cooldown_file=self.COOLDOWN_FILE,
+        )
+
+        return {
+            "mode": mode,
+            "selected": selected,
+            "needy": needy,
+            "all_cands": all_cands,
+            "platform": platform,
+            "use_tg_proxy": bool(use_tg_proxy and mt_proxy),
+            "mt_proxy": mt_proxy if (use_tg_proxy and mt_proxy) else None,
+            "http_pool_count": len(http_pool),
+            "distinct_http_ok": distinct_http_ok,
+            "candidate_http": candidate_http,
+            "has_tg_pool": bool(load_mtproto_proxy_pool()),
+        }
+
+    def render_add_account_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
+        st = self._resolve_add_flow_state(config)
+        sel = st["selected"]
+        needy = st["needy"]
+        all_cands = st["all_cands"]
+
+        if sel:
+            tag = "auto-picked" if st["mode"] == "auto" else "selected"
+            ref_txt = (
+                f"<b>{html.escape(sel['name'])}</b> "
+                f"({sel['friends']}/{sel['friends_need']} friend · {sel['days']}/{sel['days_need']}d · <i>{tag}</i>)"
+            )
+        elif st["mode"] == "none":
+            ref_txt = "🚫 Direct (No Referral)"
+        elif not all_cands:
+            ref_txt = "⚠️ No cached invite links yet (run 1 cycle first — Direct mode)"
+        else:
+            ref_txt = "✅ All accounts eligible or have pending friends (Direct mode)"
+
+        mt_host = (
+            extract_proxy_host_and_subnet(st["mt_proxy"])[0]
+            if (st["use_tg_proxy"] and st["mt_proxy"])
+            else "Direct (VPS IP)"
+        )
+
+        if st["http_pool_count"] == 0:
+            http_txt = "⚠️ proxies.txt is empty (Direct HTTP)"
+        elif sel and not st["distinct_http_ok"]:
+            http_txt = "⚠️ No distinct-/24 proxy left from referrer! Add fresh proxy first."
+        elif st["candidate_http"]:
+            cand_host = extract_proxy_host_and_subnet(st["candidate_http"])[0] or "Proxy"
+            http_txt = f"✅ Unique proxy ready (<code>{html.escape(cand_host)}</code>)"
+        else:
+            http_txt = "⚠️ Direct HTTP"
+
+        lines = [
+            "➕ <b>ADD NEW TELEGRAM ACCOUNT</b>",
+            "<i>Log into a brand-new account directly here; if a referrer is set, its invite link is applied on first launch.</i>\n",
+            f"├ 🎯 <b>Referrer:</b> {ref_txt}",
+            f"├ 📱 <b>Client Platform:</b> <code>{html.escape(st['platform'])}</code>",
+            f"├ 🛡️ <b>TG MTProto Route:</b> <code>{html.escape(str(mt_host))}</code>",
+            f"└ 🌐 <b>HTTP Proxy Isolation:</b> {http_txt}\n",
+        ]
+        if needy:
+            lines.append(f"<i>{len(needy)} existing account(s) still need a friend for $AGE eligibility.</i>")
+        if sel:
+            lines.append("<i>Safety: self-referrals &amp; already-added accounts automatically strip the invite param.</i>")
+
+        keyboard: List[List[Dict[str, str]]] = [
+            [
+                {"text": "📲 Add via Phone + OTP", "callback_data": "add_start_otp"},
+                {"text": "🧩 Add via StringSession", "callback_data": "add_start_session"},
+            ],
+            [
+                {"text": "🔑 Add / Update via initData", "callback_data": "add_acc_init"},
+            ],
+        ]
+
+        if all_cands:
+            ref_row = [{"text": "🔄 Switch Referrer", "callback_data": "add_cycle_referrer"}]
+            if sel:
+                ref_row.append({"text": "🚫 Direct (No Ref)", "callback_data": "add_clear_referrer"})
+            else:
+                ref_row.append({"text": "🎯 Auto-Pick Referrer", "callback_data": "add_auto_referrer"})
+            keyboard.append(ref_row)
+
+        plat_lbl = "Android" if st["platform"] == "android" else "Desktop"
+        tg_lbl = "Proxy" if st["use_tg_proxy"] else "Direct"
+        keyboard.append([
+            {"text": f"📱 Platform: {plat_lbl}", "callback_data": "add_toggle_platform"},
+            {"text": f"🛡️ TG Route: {tg_lbl}", "callback_data": "add_toggle_tg_route"},
+        ])
+        keyboard.append([{"text": "◀ Back to Hub", "callback_data": "view_main"}])
+        return "\n".join(lines), keyboard
+
     def render_logs_view(self) -> tuple[str, List[List[Dict[str, str]]]]:
         log_file = "logs/myage.log"
         lines = [
@@ -906,6 +1114,8 @@ class TelegramHub:
                 text, keyboard = self.render_proxy_view(cfg)
             elif self.active_view == "confirm_delete":
                 text, keyboard = self.render_confirm_delete_view(cfg)
+            elif self.active_view == "add_account":
+                text, keyboard = self.render_add_account_view(cfg)
             else:
                 text, keyboard = self.render_main_view(cfg)
 
@@ -1023,6 +1233,9 @@ class TelegramHub:
             platform=pending.get("platform", "tdesktop"),
             device_profile=pending.get("device_profile"),
             keep_connected=True,
+            invite_url=pending.get("invite_url"),
+            existing_tg_ids=set(pending.get("existing_tg_ids") or []) or None,
+            referrer_tg_id=pending.get("referrer_tg_id"),
         )
         try:
             sent = await otp.send_code()
@@ -1114,6 +1327,10 @@ class TelegramHub:
             "linked_at": res.get("linked_at") or int(time.time()),
         }
 
+        avoid_hosts = {pending["referrer_http_host"]} if (matched_idx is None and pending.get("referrer_http_host")) else None
+        avoid_subnets = {pending["referrer_http_subnet"]} if (matched_idx is None and pending.get("referrer_http_subnet")) else None
+        was_new_account = matched_idx is None
+
         saved_idx = upsert_account_record(
             cfg,
             name=res.get("tg_name") or pending.get("account_name") or "Account",
@@ -1121,9 +1338,11 @@ class TelegramHub:
             link_idx=matched_idx,
             proxy_url=None,
             user_agent=pinned_ua,
-            auto_assign_proxy=(matched_idx is None),
+            auto_assign_proxy=was_new_account,
             platform=target_platform,
             telethon_cfg=telethon_cfg,
+            avoid_proxy_hosts=avoid_hosts,
+            avoid_proxy_subnets=avoid_subnets,
         )
         if pinned_ua and 0 <= saved_idx < len(cfg["accounts"]):
             cfg["accounts"][saved_idx]["user_agent"] = pinned_ua
@@ -1139,11 +1358,97 @@ class TelegramHub:
         if saved_name in self.account_summaries and isinstance(self.account_summaries[saved_name], dict):
             self.account_summaries[saved_name]["last_error"] = None
 
+        # Lightweight first POST /api/session handshake for brand-new accounts to lock in
+        # Telegram-signed start_param attribution immediately via the new account's own proxy.
+        notice: Optional[str] = None
+        if was_new_account and res.get("init_data"):
+            from core.api import MyAgeAPI
+
+            handshake_client = MyAgeClient(
+                init_data=res["init_data"],
+                platform=saved_acc.get("platform", target_platform),
+                proxy=normalize_proxy_url(saved_acc.get("proxy")),
+                user_agent=saved_acc.get("user_agent"),
+            )
+            try:
+                s_resp = as_dict(await MyAgeAPI(handshake_client).get_session())
+                self._record_session_snapshot(saved_name, s_resp)
+                cfg = self.load_config()
+                accs_now = cfg.get("accounts", [])
+                if 0 <= saved_idx < len(accs_now):
+                    acc_now = accs_now[saved_idx]
+                    ref_now = dict(as_dict(acc_now.get("referral")))
+                    parsed_own_inv = parse_myage_invite_link(s_resp.get("invite"))
+                    if parsed_own_inv:
+                        ref_now["invite_url"] = parsed_own_inv["url"]
+                    fr_obj = as_dict(s_resp.get("friends"))
+                    if "count" in fr_obj:
+                        ref_now["friends_count"] = int(fr_obj.get("count") or 0)
+                    if "waiting" in fr_obj:
+                        ref_now["friends_waiting"] = int(fr_obj.get("waiting") or 0)
+
+                    welcome_claimed = bool(as_dict(s_resp.get("welcome")).get("claimed"))
+                    req_invite = pending.get("invite_url")
+                    ref_name = pending.get("referrer_name") or "Referrer"
+                    blocked_reason = res.get("referral_blocked_reason")
+                    param_embedded = bool(res.get("referral_param_embedded"))
+
+                    if req_invite:
+                        if blocked_reason == "self_referral":
+                            notice = "🛡️ <i>Self-referral prevented — opened direct WebView.</i>"
+                        elif blocked_reason == "existing_account":
+                            notice = "ℹ️ <i>Account already existed in config — updated without referral.</i>"
+                        elif welcome_claimed:
+                            notice = (
+                                f"ℹ️ <i>Added <b>{html.escape(saved_name)}</b>, but it already used My Age before "
+                                f"— slot kept open for <b>{html.escape(ref_name)}</b>.</i>"
+                            )
+                        elif param_embedded:
+                            ref_tg_id = pending.get("referrer_tg_id")
+                            ref_slot_idx = pending.get("referrer_idx")
+                            resolved_ref_idx: Optional[int] = None
+                            for r_i, r_acc in enumerate(accs_now):
+                                r_uid = extract_tg_user_id(r_acc.get("init_data", "")) or (r_acc.get("telethon") or {}).get("tg_id")
+                                if ref_tg_id is not None and r_uid == ref_tg_id:
+                                    resolved_ref_idx = r_i
+                                    break
+                            if resolved_ref_idx is None and isinstance(ref_slot_idx, int) and 0 <= ref_slot_idx < len(accs_now):
+                                resolved_ref_idx = ref_slot_idx
+
+                            ref_now["referred_by_tg_id"] = ref_tg_id
+                            ref_now["referred_by_name"] = ref_name
+                            ref_now["referred_at"] = int(time.time())
+                            if resolved_ref_idx is not None and resolved_ref_idx != saved_idx:
+                                record_pending_referral(cfg, resolved_ref_idx, target_uid, saved_name)
+                            notice = (
+                                f"🤝 <i>Added <b>{html.escape(saved_name)}</b> via <b>{html.escape(ref_name)}</b>'s invite "
+                                "(credits after 1 spin + task).</i>"
+                            )
+                        else:
+                            notice = (
+                                f"⚠️ <i>Added <b>{html.escape(saved_name)}</b>, but Telegram did not embed start_param "
+                                f"— referrer slot kept open for <b>{html.escape(ref_name)}</b>.</i>"
+                            )
+                    else:
+                        notice = f"✅ <i>Added new account <b>{html.escape(saved_name)}</b> (Direct mode).</i>"
+
+                    if ref_now:
+                        acc_now["referral"] = ref_now
+                    self.save_config(cfg)
+            except Exception as hs_err:
+                log.warning(f"Post-login My Age handshake note for {saved_name}: {hs_err}")
+                notice = f"✅ <i>Added <b>{html.escape(saved_name)}</b> (first sync will run next cycle).</i>"
+            finally:
+                await handshake_client.close()
+        elif pending.get("invite_url") and not was_new_account:
+            notice = f"ℹ️ <i><b>{html.escape(saved_name)}</b> already exists in config — refreshed session in-place (no referral applied).</i>"
+
+        self._last_notice = notice
         await self._close_pending_auth_helper()
         await self._cleanup_prompt(chat_id, user_msg_id)
         self._reset_pending_auth()
         self.selected_account_idx = saved_idx
-        self.active_view = "auth"
+        self.active_view = "main" if was_new_account else "auth"
         self._save_state()
         await self.update_dashboard()
         return saved_idx
@@ -1164,6 +1469,9 @@ class TelegramHub:
         if data == "noop":
             await self.answer_callback_query(cb_id)
             return
+
+        if data not in ("refresh_dashboard", "noop") and not data.startswith("tog:"):
+            self._last_notice = None
 
         preserve_auth_callbacks = {"otp_use_saved_phone"}
         if (
@@ -1317,7 +1625,7 @@ class TelegramHub:
             await self.answer_callback_query(cb_id, "Cancelled.")
             await self.update_dashboard()
 
-        elif data in ("add_account", "add_acc_init", "auth_paste_init"):
+        elif data in ("add_acc_init", "auth_paste_init"):
             await self._close_pending_auth_helper()
             self._reset_pending_auth()
             self.user_state = "waiting_for_init_data"
@@ -1330,6 +1638,176 @@ class TelegramHub:
                 "<i>(Send /cancel to abort)</i>",
                 reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
             )
+
+        elif data == "add_account":
+            self._add_flow["referrer_mode"] = "auto"
+            self._add_flow["referrer_idx"] = None
+            self.active_view = "add_account"
+            self._save_state()
+            await self.answer_callback_query(cb_id)
+            await self.update_dashboard()
+
+        elif data == "add_cycle_referrer":
+            cfg = self.load_config()
+            st = self._resolve_add_flow_state(cfg)
+            all_cands = st["all_cands"]
+            if not all_cands:
+                await self.answer_callback_query(cb_id, "No cached invite links yet — run 1 cycle first.")
+                return
+            cur_idx = st["selected"]["idx"] if st["selected"] else None
+            pos = next((i for i, c in enumerate(all_cands) if c["idx"] == cur_idx), -1)
+            nxt = all_cands[(pos + 1) % len(all_cands)]
+            self._add_flow["referrer_mode"] = "manual"
+            self._add_flow["referrer_idx"] = nxt["idx"]
+            await self.answer_callback_query(cb_id, f"Referrer: {nxt['name']}")
+            await self.update_dashboard()
+
+        elif data == "add_clear_referrer":
+            self._add_flow["referrer_mode"] = "none"
+            self._add_flow["referrer_idx"] = None
+            await self.answer_callback_query(cb_id, "Switched to Direct (no referral).")
+            await self.update_dashboard()
+
+        elif data == "add_auto_referrer":
+            self._add_flow["referrer_mode"] = "auto"
+            self._add_flow["referrer_idx"] = None
+            await self.answer_callback_query(cb_id, "Auto-picking neediest referrer.")
+            await self.update_dashboard()
+
+        elif data == "add_toggle_platform":
+            cur_plat = self._add_flow.get("platform") or resolve_default_telethon_platform(None)
+            new_plat = "android" if cur_plat != "android" else "tdesktop"
+            self._add_flow["platform"] = new_plat
+            await self.answer_callback_query(cb_id, f"New account platform: {new_plat}")
+            await self.update_dashboard()
+
+        elif data == "add_toggle_tg_route":
+            cfg = self.load_config()
+            st = self._resolve_add_flow_state(cfg)
+            if not st["use_tg_proxy"]:
+                if not st["has_tg_pool"]:
+                    await self.answer_callback_query(cb_id, "No proxies in proxies_tg.txt or proxies.txt.")
+                    return
+                if not has_telethon_proxy_backend():
+                    await self.answer_callback_query(cb_id, "python-socks missing — keeping TG Direct.")
+                    return
+                self._add_flow["use_tg_proxy"] = True
+                await self.answer_callback_query(cb_id, "TG MTProto route: Unique Proxy")
+            else:
+                self._add_flow["use_tg_proxy"] = False
+                await self.answer_callback_query(cb_id, "TG MTProto route: Direct (VPS IP)")
+            await self.update_dashboard()
+
+        elif data in ("add_start_otp", "add_start_session"):
+            if not HAS_TELETHON:
+                await self.answer_callback_query(cb_id, "Telethon is not installed on the server.")
+                return
+            cfg = self.load_config()
+            api_id, api_hash = resolve_telethon_app_creds(cfg)
+            if not api_id or not api_hash:
+                await self.answer_callback_query(cb_id, "TELEGRAM_API_ID/HASH not configured in .env.")
+                return
+            st = self._resolve_add_flow_state(cfg)
+            if st["use_tg_proxy"] and st["mt_proxy"] and not has_telethon_proxy_backend():
+                await self.answer_callback_query(cb_id, "python-socks missing! Switch TG route to Direct.")
+                return
+            eff_platform = st["platform"]
+            pinned_device = pick_unique_telethon_device(
+                cfg,
+                seed=f"new:{int(time.time())}",
+                platform=eff_platform,
+            )
+            sel_ref = st["selected"]
+            existing_ids = collect_existing_tg_ids(cfg)
+            self._pending_auth = {
+                "mode": "new",
+                "account_idx": None,
+                "account_name": "New Account",
+                "platform": eff_platform,
+                "api_id": api_id,
+                "api_hash": api_hash,
+                "mtproto_proxy": st["mt_proxy"] if st["use_tg_proxy"] else None,
+                "use_proxy": bool(st["use_tg_proxy"] and st["mt_proxy"]),
+                "device_profile": pinned_device,
+                "invite_url": sel_ref["invite_url"] if sel_ref else None,
+                "referrer_idx": sel_ref["idx"] if sel_ref else None,
+                "referrer_tg_id": sel_ref["tg_id"] if sel_ref else None,
+                "referrer_name": sel_ref["name"] if sel_ref else None,
+                "referrer_http_host": sel_ref["http_host"] if sel_ref else None,
+                "referrer_http_subnet": sel_ref["http_subnet"] if sel_ref else None,
+                "existing_tg_ids": sorted(existing_ids),
+            }
+            ref_line = (
+                f"🎯 Referrer: <b>{html.escape(sel_ref['name'])}</b> ({sel_ref['friends']}/{sel_ref['friends_need']} friend)\n"
+                if sel_ref
+                else "🎯 Referrer: <i>Direct (No Referral)</i>\n"
+            )
+            mt_lbl = (
+                extract_proxy_host_and_subnet(st["mt_proxy"])[0]
+                if (st["use_tg_proxy"] and st["mt_proxy"])
+                else "Direct (VPS IP)"
+            )
+            await self.answer_callback_query(cb_id)
+            if data == "add_start_otp":
+                self.user_state = "waiting_for_otp_phone"
+                await self._send_prompt(
+                    "📲 <b>Add New Account via Phone + OTP</b>\n\n"
+                    f"{ref_line}"
+                    f"Platform: <code>{html.escape(eff_platform)}</code>\n"
+                    f"Device Profile: <code>{html.escape(pinned_device['device_model'])}</code>\n"
+                    f"TG Route: <code>{html.escape(str(mt_lbl))}</code>\n\n"
+                    "Send the new account's phone number with country code (e.g. <code>+234...</code>):",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
+                )
+            else:
+                self.user_state = "waiting_for_string_session"
+                await self._send_prompt(
+                    "🧩 <b>Add New Account via StringSession</b>\n\n"
+                    f"{ref_line}"
+                    f"Platform: <code>{html.escape(eff_platform)}</code>\n"
+                    f"TG Route: <code>{html.escape(str(mt_lbl))}</code>\n\n"
+                    "Paste a valid Telethon <code>StringSession</code> below.\n"
+                    "<i>Your message will be deleted immediately after verification.</i>",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "cancel_input"}]]},
+                )
+
+        elif data == "check_elig_now":
+            cfg = self.load_config()
+            _, acc = self._get_selected_account(cfg)
+            if not acc:
+                await self.answer_callback_query(cb_id, "No account selected.")
+                return
+            await self.answer_callback_query(cb_id, "🔍 Checking $AGE eligibility...")
+            from bot import AccountWorker
+
+            worker = AccountWorker(
+                acc,
+                notifier=None,
+                full_config=cfg,
+                config_file=self.CONFIG_FILE,
+                cooldown_file=self.COOLDOWN_FILE,
+            )
+            try:
+                res = await worker.check_eligibility_now(quiet=False)
+            except Exception as e:
+                res = {"success": False, "error": str(e)}
+            finally:
+                await worker.close()
+            acc_name = acc.get("name", "Account")
+            if res.get("success") and res.get("eligibility"):
+                snap = res["eligibility"]
+                prev = dict(self.account_summaries.get(acc_name) or {})
+                prev["eligibility"] = snap
+                if res.get("invite_url"):
+                    prev["invite_url"] = res["invite_url"]
+                prev["friends_waiting"] = int(res.get("friends_waiting") or 0)
+                self.account_summaries[acc_name] = prev
+                self._last_notice = f"🎯 <i>{html.escape(acc_name)}: {html.escape(format_eligibility_summary(snap, friends_waiting=prev['friends_waiting']))}</i>"
+                self.active_view = "main"
+                self._save_state()
+            else:
+                self._last_notice = f"⚠️ <i>Eligibility check failed: {html.escape(str(res.get('error') or 'Unknown error'))}</i>"
+            await self.update_dashboard()
 
         elif data == "auth_tg_direct":
             cfg = self.load_config()
@@ -1648,6 +2126,9 @@ class TelegramHub:
                     temp_session_str=pending.get("temp_session_str"),
                     phone_code_hash=pending.get("phone_code_hash"),
                     keep_connected=True,
+                    invite_url=pending.get("invite_url"),
+                    existing_tg_ids=set(pending.get("existing_tg_ids") or []) or None,
+                    referrer_tg_id=pending.get("referrer_tg_id"),
                 )
                 self._pending_auth["otp_helper"] = otp
             try:
@@ -1708,6 +2189,9 @@ class TelegramHub:
                     device_profile=pending.get("device_profile"),
                     temp_session_str=pending.get("temp_session_str"),
                     keep_connected=True,
+                    invite_url=pending.get("invite_url"),
+                    existing_tg_ids=set(pending.get("existing_tg_ids") or []) or None,
+                    referrer_tg_id=pending.get("referrer_tg_id"),
                 )
                 self._pending_auth["otp_helper"] = otp
             try:
@@ -1742,6 +2226,9 @@ class TelegramHub:
                     proxy_url=pending.get("mtproto_proxy") if pending.get("use_proxy") else None,
                     platform=pending.get("platform", "tdesktop"),
                     device_profile=pending.get("device_profile"),
+                    invite_url=pending.get("invite_url"),
+                    existing_tg_ids=set(pending.get("existing_tg_ids") or []) or None,
+                    referrer_tg_id=pending.get("referrer_tg_id"),
                 )
             except Exception as e:
                 await self._send_prompt(
@@ -1809,6 +2296,18 @@ class TelegramHub:
                     acct_key = account_key_for_config(accs[saved_idx])
                     set_cooldown(acct_key, "auth_paused", 0, cooldown_file=self.COOLDOWN_FILE)
                     set_cooldown(acct_key, "auth_alert", 0, cooldown_file=self.COOLDOWN_FILE)
+                    parsed_inv_s = parse_myage_invite_link(as_dict(s_resp).get("invite"))
+                    fr_s = as_dict(as_dict(s_resp).get("friends"))
+                    if parsed_inv_s or fr_s:
+                        ref_s = dict(as_dict(accs[saved_idx].get("referral")))
+                        if parsed_inv_s:
+                            ref_s["invite_url"] = parsed_inv_s["url"]
+                        if "count" in fr_s:
+                            ref_s["friends_count"] = int(fr_s.get("count") or 0)
+                        if "waiting" in fr_s:
+                            ref_s["friends_waiting"] = int(fr_s.get("waiting") or 0)
+                        accs[saved_idx]["referral"] = ref_s
+                        self.save_config(updated_cfg)
                 self._record_session_snapshot(display_name, s_resp)
 
                 await self._cleanup_prompt(chat_id, msg_id)
