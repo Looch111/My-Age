@@ -11,5 +11,9 @@ config.json
 .env
 proxies.txt
 proxies_tg.txt
+*.lock
 .venv/
 env/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
