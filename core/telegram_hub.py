@@ -14,6 +14,7 @@ from core.auth import (
     HAS_TELETHON,
     TelethonOTPLogin,
     TelethonSessionImporter,
+    has_main_webview_support,
     has_telethon_proxy_backend,
     normalize_device_profile,
     pick_unique_telethon_device,
@@ -29,6 +30,7 @@ from core.utils import (
     as_dict,
     atomic_write_json,
     clear_account_auth_cooldowns,
+    clear_account_channel_cooldowns,
     collect_existing_tg_ids,
     default_config,
     extract_init_data_from_url,
@@ -741,7 +743,7 @@ class TelegramHub:
             ],
             [
                 {"text": f"Auto-Wallet: {icon(s.get('auto_wallet', True))}", "callback_data": "tog:auto_wallet"},
-                {"text": f"Auto-Join TG: {icon(s.get('auto_join_channels', False))}", "callback_data": "tog:auto_join_channels"},
+                {"text": f"Auto-Join TG: {icon(s.get('auto_join_channels', True))}", "callback_data": "tog:auto_join_channels"},
             ],
             [
                 {"text": f"Eligibility Check: {icon(s.get('auto_eligibility', True))}", "callback_data": "tog:auto_eligibility"},
@@ -1019,6 +1021,15 @@ class TelegramHub:
         else:
             http_txt = "⚠️ Direct HTTP"
 
+        enabled_existing = [a for a in (config.get("accounts") or []) if isinstance(a, dict) and a.get("enabled", True)]
+        unsynced_cnt = sum(
+            1 for a in enabled_existing
+            if not parse_myage_invite_link(
+                as_dict(a.get("referral")).get("invite_url")
+                or as_dict(self.account_summaries.get(a.get("name", ""))).get("invite_url")
+            )
+        )
+
         lines = [
             "➕ <b>ADD NEW TELEGRAM ACCOUNT</b>",
             "<i>Log into a brand-new account directly here; if a referrer is set, its invite link is applied on first launch.</i>\n",
@@ -1027,10 +1038,20 @@ class TelegramHub:
             f"├ 🛡️ <b>TG MTProto Route:</b> <code>{html.escape(str(mt_host))}</code>",
             f"└ 🌐 <b>HTTP Proxy Isolation:</b> {http_txt}\n",
         ]
+        if sel and sel.get("parsed_invite", {}).get("mode") == "main_app" and not has_main_webview_support():
+            lines.append(
+                "🛑 <b>Server Telethon is too old for ?startapp= referrals!</b> "
+                "Run <code>pip install -U telethon</code> and restart before adding referred accounts.\n"
+            )
+        if unsynced_cnt > 0:
+            lines.append(
+                f"⚠️ <i>{unsynced_cnt} existing account(s) haven't synced invite links yet "
+                "— tap Settings → 🔍 Check Eligibility on them first if you want them as referrers.</i>"
+            )
         if needy:
             lines.append(f"<i>{len(needy)} existing account(s) still need a friend for $AGE eligibility.</i>")
         if sel:
-            lines.append("<i>Safety: self-referrals &amp; already-added accounts automatically strip the invite param.</i>")
+            lines.append("<i>Safety: self-referrals &amp; already-added accounts strip the invite param; missing start_param fails closed (never burns a fresh account).</i>")
 
         keyboard: List[List[Dict[str, str]]] = [
             [
@@ -1331,10 +1352,21 @@ class TelegramHub:
         avoid_subnets = {pending["referrer_http_subnet"]} if (matched_idx is None and pending.get("referrer_http_subnet")) else None
         was_new_account = matched_idx is None
 
+        # Fail-closed referral guard: if a referrer was requested for a brand-new account and
+        # Telegram did NOT embed start_param into signed initData, NEVER call POST /api/session
+        # and NEVER leave it enabled (calling /api/session without start_param would permanently
+        # register the account on My Age with no referrer).
+        referral_failed_closed = bool(
+            was_new_account
+            and pending.get("invite_url")
+            and not res.get("referral_blocked_reason")
+            and not res.get("referral_param_embedded")
+        )
+
         saved_idx = upsert_account_record(
             cfg,
             name=res.get("tg_name") or pending.get("account_name") or "Account",
-            init_data=res.get("init_data") or "",
+            init_data="" if referral_failed_closed else (res.get("init_data") or ""),
             link_idx=matched_idx,
             proxy_url=None,
             user_agent=pinned_ua,
@@ -1346,6 +1378,8 @@ class TelegramHub:
         )
         if pinned_ua and 0 <= saved_idx < len(cfg["accounts"]):
             cfg["accounts"][saved_idx]["user_agent"] = pinned_ua
+        if referral_failed_closed and 0 <= saved_idx < len(cfg["accounts"]):
+            cfg["accounts"][saved_idx]["enabled"] = False
         self.save_config(cfg)
 
         saved_acc = cfg["accounts"][saved_idx]
@@ -1361,7 +1395,16 @@ class TelegramHub:
         # Lightweight first POST /api/session handshake for brand-new accounts to lock in
         # Telegram-signed start_param attribution immediately via the new account's own proxy.
         notice: Optional[str] = None
-        if was_new_account and res.get("init_data"):
+        if referral_failed_closed:
+            ref_err = res.get("referral_error") or "Telegram did not embed start_param into initData"
+            ref_name = pending.get("referrer_name") or "Referrer"
+            log.warning(f"Referral fail-closed for {saved_name} (kept untouched on My Age): {ref_err}")
+            notice = (
+                f"🛑 <i>Saved <b>{html.escape(saved_name)}</b> <b>PAUSED (untouched on My Age)</b> because "
+                f"referral <code>start_param</code> failed to attach ({html.escape(str(ref_err))}). "
+                f"Slot kept open for <b>{html.escape(ref_name)}</b> — upgrade Telethon or retry so the referral is not wasted.</i>"
+            )
+        elif was_new_account and res.get("init_data"):
             from core.api import MyAgeAPI
 
             handshake_client = MyAgeClient(
@@ -1421,8 +1464,8 @@ class TelegramHub:
                             if resolved_ref_idx is not None and resolved_ref_idx != saved_idx:
                                 record_pending_referral(cfg, resolved_ref_idx, target_uid, saved_name)
                             notice = (
-                                f"🤝 <i>Added <b>{html.escape(saved_name)}</b> via <b>{html.escape(ref_name)}</b>'s invite "
-                                "(credits after 1 spin + task).</i>"
+                                f"🤝 <i>Added <b>{html.escape(saved_name)}</b> via <b>{html.escape(ref_name)}</b>'s invite! "
+                                "Tap Run Now (turn Auto-Join TG ON in Settings if Step 1 includes channel tasks).</i>"
                             )
                         else:
                             notice = (
@@ -1534,10 +1577,16 @@ class TelegramHub:
             _, acc = self._get_selected_account(cfg)
             if acc:
                 settings = acc.setdefault("settings", {})
-                default_val = False if key in ("auto_tower", "auto_join_channels") else True
+                default_val = False if key == "auto_tower" else True
                 current_val = settings.get(key, default_val)
                 settings[key] = not current_val
                 self.save_config(cfg)
+                if key == "auto_join_channels" and settings[key]:
+                    clear_account_channel_cooldowns(
+                        account_key_for_config(acc),
+                        cooldown_file=self.COOLDOWN_FILE,
+                        fallback_name_key=f"name:{acc.get('name', 'Account')}",
+                    )
                 await self.answer_callback_query(cb_id, f"Toggled {key}!")
                 await self.update_dashboard()
 

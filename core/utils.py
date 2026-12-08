@@ -606,7 +606,7 @@ def default_account_settings() -> Dict[str, Any]:
         "auto_story": True,
         "auto_tag": True,
         "auto_bio": True,
-        "auto_join_channels": False,
+        "auto_join_channels": True,
         "auto_wallet": True,
         "auto_eligibility": True,
         "boss_min_charges": 10,
@@ -796,6 +796,92 @@ def clear_account_auth_cooldowns(
                     changed = True
     if changed:
         atomic_write_json(cooldown_file, data)
+
+
+def clear_account_channel_cooldowns(
+    account_key: str,
+    cooldown_file: str = "sessions/cooldowns.json",
+    fallback_name_key: Optional[str] = None,
+) -> None:
+    """Clears persisted channel:* cooldown entries (e.g. when Auto-Join TG is switched ON)."""
+    if not cooldown_file or not os.path.exists(cooldown_file):
+        return
+    data = load_cooldowns(cooldown_file)
+    changed = False
+    keys = [str(account_key)]
+    if fallback_name_key and str(fallback_name_key) not in keys:
+        keys.append(str(fallback_name_key))
+    for k in keys:
+        bucket = data.get(k)
+        if isinstance(bucket, dict):
+            to_drop = [ak for ak in list(bucket.keys()) if str(ak).startswith("channel:")]
+            for ak in to_drop:
+                bucket.pop(ak, None)
+                changed = True
+    if changed:
+        atomic_write_json(cooldown_file, data)
+
+
+def parse_telegram_join_target(raw_link: Optional[str]) -> Optional[Dict[str, str]]:
+    """
+    Parses a Telegram channel/group/bot URL or @username into a structured join target:
+      - https://t.me/+HASH or https://t.me/joinchat/HASH -> {'kind': 'invite', 'hash': HASH}
+      - https://t.me/SomeBot?start=PARAM                 -> {'kind': 'bot', 'username': 'SomeBot', 'start_param': PARAM}
+      - https://t.me/s/channel or https://t.me/channel/9 -> {'kind': 'public', 'username': 'channel'}
+      - @channel                                         -> {'kind': 'public', 'username': 'channel'}
+    Returns None for non-Telegram URLs or non-joinable links (share/boost/addlist/proxy).
+    """
+    if not isinstance(raw_link, str):
+        return None
+    text = raw_link.strip()
+    if not text:
+        return None
+    if text.startswith("@"):
+        uname = text.lstrip("@").split("/")[0].split("?")[0].strip()
+        if uname and not any(ch.isspace() for ch in uname):
+            return {"kind": "public", "username": uname}
+        return None
+
+    candidate = text
+    if "://" not in candidate and candidate.lower().startswith(("t.me/", "telegram.me/")):
+        candidate = "https://" + candidate
+    parsed = urllib.parse.urlparse(candidate)
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("t.me", "telegram.me", "www.t.me", "www.telegram.me"):
+        return None
+
+    parts = [p.strip() for p in (parsed.path or "").split("/") if p.strip()]
+    if not parts:
+        return None
+
+    first_l = parts[0].lower()
+    if first_l in ("share", "boost", "addlist", "addstickers", "addemoji", "proxy", "socks", "iv", "c"):
+        return None
+
+    if parts[0].startswith("+"):
+        inv_hash = parts[0][1:].strip()
+        return {"kind": "invite", "hash": inv_hash} if inv_hash else None
+
+    if first_l == "joinchat":
+        inv_hash = parts[1].strip() if len(parts) >= 2 else ""
+        return {"kind": "invite", "hash": inv_hash} if inv_hash else None
+
+    if first_l == "s" and len(parts) >= 2:
+        uname = parts[1].lstrip("@").strip()
+    else:
+        uname = parts[0].lstrip("@").strip()
+    if not uname:
+        return None
+
+    qs = urllib.parse.parse_qs(parsed.query or "", keep_blank_values=False)
+    start_vals = qs.get("start") or []
+    startapp_vals = qs.get("startapp") or []
+    if start_vals and start_vals[0].strip():
+        return {"kind": "bot", "username": uname, "start_param": start_vals[0].strip()}
+    if startapp_vals and startapp_vals[0].strip():
+        return {"kind": "bot_app", "username": uname, "start_param": startapp_vals[0].strip()}
+
+    return {"kind": "public", "username": uname}
 
 
 def upsert_account_record(

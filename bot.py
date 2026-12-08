@@ -32,6 +32,7 @@ from core.utils import (
     normalize_eligibility_snapshot,
     normalize_proxy_url,
     parse_myage_invite_link,
+    parse_telegram_join_target,
     pick_unused_proxy,
     prune_pending_referrals,
     set_cooldown,
@@ -84,7 +85,7 @@ class AccountWorker:
         self.auto_story = self.settings.get("auto_story", True)
         self.auto_tag = self.settings.get("auto_tag", True)
         self.auto_bio = self.settings.get("auto_bio", True)
-        self.auto_join_channels = self.settings.get("auto_join_channels", False)
+        self.auto_join_channels = self.settings.get("auto_join_channels", True)
         self.auto_wallet = self.settings.get("auto_wallet", True)
         self.auto_eligibility = self.settings.get("auto_eligibility", True)
         self.boss_min_charges = self.settings.get("boss_min_charges", 10)
@@ -673,7 +674,7 @@ class AccountWorker:
             return "skip"
         if (task_d.get("waitLeftMs") or 0) > 0:
             return "skip"
-        kind = task_d.get("kind")
+        kind = str(task_d.get("kind") or "").strip().lower()
         if kind in ("upload", "kyc", "proof"):
             return "skip"
         if kind == "x_follow" and not x_linked:
@@ -683,7 +684,13 @@ class AccountWorker:
             return "offer" if offer_state == "play" else "skip"
         if kind == "drama":
             return "drama"
-        if kind == "channel":
+        tg_url = task_d.get("url") or task_d.get("link") or task_d.get("channel")
+        if kind in ("channel", "tg", "telegram", "chat", "subscribe", "join"):
+            return "channel"
+        if parse_telegram_join_target(tg_url) and (
+            task_d.get("checked")
+            or str(task_d.get("icon") or "").strip().lower() in ("tg", "chat")
+        ):
             return "channel"
         return "claim"
 
@@ -692,30 +699,47 @@ class AccountWorker:
             tasks_data = as_dict(await self.api.get_tasks())
             tasks_list = [t for t in as_list(tasks_data.get("tasks")) if isinstance(t, dict)]
             x_linked = bool(as_dict(session_resp.get("x")).get("linked"))
-            actionable = []
+            step1_actionable = []
+            other_actionable = []
             for task in tasks_list:
                 mode = self._classify_task(task, x_linked)
                 if mode != "skip":
-                    actionable.append((mode, task))
+                    if task.get("step") == 1:
+                        step1_actionable.append((mode, task))
+                    else:
+                        other_actionable.append((mode, task))
+
+            random.shuffle(step1_actionable)
+            random.shuffle(other_actionable)
+            actionable = step1_actionable + other_actionable
 
             if actionable:
-                random.shuffle(actionable)
-                log.debug(f"[{self.name}] Found {len(actionable)} actionable quests...")
+                log.debug(f"[{self.name}] Found {len(actionable)} actionable quests ({len(step1_actionable)} in Step 1)...")
                 for mode, task in actionable:
                     t_id = task.get("id")
                     t_title = task.get("title", t_id)
+                    tg_url = task.get("url") or task.get("link") or task.get("channel")
+                    joined_ok = False
 
                     if mode == "channel":
                         ch_key = f"channel:{t_id}"
                         if is_in_cooldown(self._acct_key, ch_key, cooldown_file=self.cooldown_file):
-                            log.debug(f"[{self.name}] Channel task '{t_title}' in 24h verify cooldown. Skipping.")
-                            continue
-                        if self.auto_join_channels and self.telethon.is_configured and task.get("url"):
-                            log.debug(f"[{self.name}] Joining channel for task '{t_title}'...")
-                            if await self.telethon.join_channel(task["url"]):
-                                await asyncio.sleep(random.uniform(3.0, 6.0))
+                            cd_entry = get_cooldown_entry(self._acct_key, ch_key, cooldown_file=self.cooldown_file)
+                            was_joined_before = isinstance(cd_entry, dict) and bool(cd_entry.get("joined"))
+                            if not (self.auto_join_channels and self.telethon.is_configured and not was_joined_before):
+                                log.debug(f"[{self.name}] Channel task '{t_title}' in verify cooldown. Skipping.")
+                                continue
+                            log.info(f"[{self.name}] Retrying channel task '{t_title}' now that Auto-Join TG is enabled...")
+
+                        if self.auto_join_channels and self.telethon.is_configured and tg_url:
+                            log.info(f"[{self.name}] 📣 Joining Telegram target for task '{t_title}'...")
+                            joined_ok = await self.telethon.join_channel(tg_url)
+                            if joined_ok:
+                                await asyncio.sleep(random.uniform(4.0, 7.0))
                         elif not self.auto_join_channels:
                             log.debug(f"[{self.name}] Checking channel task '{t_title}' once (auto_join_channels=False).")
+                        elif not self.telethon.is_configured:
+                            log.debug(f"[{self.name}] Cannot auto-join '{t_title}' (no Telethon session linked).")
 
                     try:
                         if mode == "offer":
@@ -732,32 +756,58 @@ class AccountWorker:
                         req_presses = task.get("pressesRequired", 1) or 1
                         done_presses = task.get("presses", 0) or 0
                         needed_presses = max(1, req_presses - done_presses)
+                        # After a fresh Telegram join, allow 1 extra check retry for Bot API propagation lag
+                        total_attempts = needed_presses + (1 if (mode == "channel" and joined_ok) else 0)
 
                         completed = False
-                        for p in range(needed_presses):
+                        for p in range(total_attempts):
                             current_step = done_presses + p + 1
                             if req_presses > 1:
                                 log.debug(f"[{self.name}] Task '{t_title}': sending click {current_step}/{req_presses}...")
                             else:
                                 log.debug(f"[{self.name}] Attempting task: {t_title}...")
 
-                            t_res = as_dict(await self.api.claim_task(t_id))
+                            try:
+                                t_res = as_dict(await self.api.claim_task(t_id))
+                            except MyAgeAPIError as claim_err:
+                                if mode == "channel" and joined_ok and p < total_attempts - 1:
+                                    log.debug(f"[{self.name}] Channel verify pending for '{t_title}' ({claim_err}); retrying after delay...")
+                                    await asyncio.sleep(random.uniform(4.5, 7.0))
+                                    continue
+                                raise
+
                             task_obj = as_dict(t_res.get("task"))
                             if task_obj.get("done") or t_res.get("reward") or t_res.get("ok"):
                                 stats["tasks_done"] += 1
                                 completed = True
+                                if mode == "channel":
+                                    set_cooldown(self._acct_key, f"channel:{t_id}", 0, cooldown_file=self.cooldown_file)
                                 log.info(f"[{self.name}] ✅ Task completed: {t_title}")
                                 break
-                            await asyncio.sleep(random.uniform(2.5, 4.8))
+                            await asyncio.sleep(random.uniform(3.5, 6.0) if (mode == "channel" and joined_ok) else random.uniform(2.5, 4.8))
 
                         if not completed:
                             log.debug(f"[{self.name}] Task '{t_title}' awaiting verification.")
                             if mode == "channel":
-                                set_cooldown(self._acct_key, f"channel:{t_id}", 86400, cooldown_file=self.cooldown_file)
+                                ttl = 7200 if (self.auto_join_channels and not joined_ok) else 86400
+                                set_cooldown(
+                                    self._acct_key,
+                                    f"channel:{t_id}",
+                                    ttl,
+                                    meta={"joined": joined_ok},
+                                    cooldown_file=self.cooldown_file,
+                                )
                     except MyAgeAPIError as e:
                         log.warning(f"[{self.name}] Task '{t_title}' note: {e}")
                         if mode == "channel":
-                            set_cooldown(self._acct_key, f"channel:{t_id}", 86400, cooldown_file=self.cooldown_file)
+                            ttl = 7200 if (self.auto_join_channels and not joined_ok) else 86400
+                            set_cooldown(
+                                self._acct_key,
+                                f"channel:{t_id}",
+                                ttl,
+                                meta={"joined": joined_ok},
+                                cooldown_file=self.cooldown_file,
+                            )
                     await asyncio.sleep(random.uniform(2.0, 4.5))
         except MyAgeAPIError as e:
             log.warning(f"[{self.name}] Error loading tasks: {e}")

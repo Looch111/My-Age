@@ -21,6 +21,7 @@ from core.auth import (
     _LEGACY_DESKTOP_PROFILES,
     _parse_api_apps_env,
     _resolve_sqlite_path,
+    has_main_webview_support,
     has_telethon_proxy_backend,
     normalize_device_profile,
     pick_unique_telethon_device,
@@ -1071,10 +1072,17 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
             if (avoid_ref_hosts and cand_h in avoid_ref_hosts) or (avoid_ref_subnets and cand_s in avoid_ref_subnets):
                 http_proxy_arg = None
 
+        referral_failed_closed = bool(
+            was_new_slot
+            and selected_referrer
+            and not res.get("referral_blocked_reason")
+            and not res.get("referral_param_embedded")
+        )
+
         saved_idx = upsert_account_record(
             cfg,
             name=res.get("tg_name") or expected_phone or "Account",
-            init_data=res.get("init_data") or "",
+            init_data="" if referral_failed_closed else (res.get("init_data") or ""),
             link_idx=matched_slot,
             proxy_url=http_proxy_arg,
             user_agent=pinned_ua,
@@ -1097,12 +1105,20 @@ async def run_qr_onboarding(ask_start_at_end: bool = True) -> bool:
         )
         if pinned_ua and 0 <= saved_idx < len(cfg["accounts"]):
             cfg["accounts"][saved_idx]["user_agent"] = pinned_ua
+        if referral_failed_closed and 0 <= saved_idx < len(cfg["accounts"]):
+            cfg["accounts"][saved_idx]["enabled"] = False
         atomic_write_json(CONFIG_FILE, cfg)
         saved_acc = cfg["accounts"][saved_idx]
 
         # Lightweight first POST /api/session handshake for new accounts to lock in referral attribution
         ref_summary_line = ""
-        if was_new_slot and res.get("init_data"):
+        if referral_failed_closed:
+            ref_err = res.get("referral_error") or "Telegram did not embed start_param into initData"
+            ref_summary_line = (
+                f"   🛑 PAUSED (untouched on My Age) — referral start_param did not attach ({ref_err}). "
+                f"Referrer slot kept open for {selected_referrer['name']}."
+            )
+        elif was_new_slot and res.get("init_data"):
             from core.api import MyAgeAPI
 
             hs_client = MyAgeClient(
@@ -1307,9 +1323,17 @@ def run_doctor(config: Dict[str, Any]) -> Dict[str, int]:
 
     # 1. Runtime Dependencies
     has_socks = has_telethon_proxy_backend()
+    has_main_wv = has_main_webview_support()
     has_ton = has_ton_wallet_support()
     print("[Dependencies]")
     print(f"  • telethon       : {'✅ Installed' if HAS_TELETHON else '🔴 MISSING'}")
+    if HAS_TELETHON:
+        print(
+            "  • MainWebView TL : "
+            + ("✅ Supported (?startapp= referrals ready)" if has_main_wv else "⚠️ Missing (run: pip install -U telethon for ?startapp= referrals)")
+        )
+        if not has_main_wv:
+            warnings += 1
     print(f"  • python-socks   : {'✅ Installed' if has_socks else '🔴 MISSING (Telethon proxies disabled!)'}")
     print(f"  • curl_cffi      : {'✅ Installed' if HAS_CURL_CFFI else '🔴 MISSING'}")
     print(f"  • pytoniq (TON)  : {'✅ Installed' if has_ton else '⚠️ Missing (wallet linking unavailable)'}")

@@ -17,6 +17,7 @@ from core.utils import (
     load_env_file,
     normalize_proxy_url,
     parse_myage_invite_link,
+    parse_telegram_join_target,
 )
 
 try:
@@ -26,6 +27,7 @@ try:
         AuthKeyInvalidError,
         AuthKeyUnregisteredError,
         FloodWaitError,
+        InviteRequestSentError,
         PasswordHashInvalidError,
         PeerIdInvalidError,
         PhoneCodeExpiredError,
@@ -64,6 +66,7 @@ except ImportError:  # pragma: no cover
     AuthKeyInvalidError = _TelethonStubError  # type: ignore[misc, assignment]
     AuthKeyUnregisteredError = _TelethonStubError  # type: ignore[misc, assignment]
     FloodWaitError = _TelethonStubError  # type: ignore[misc, assignment]
+    InviteRequestSentError = _TelethonStubError  # type: ignore[misc, assignment]
     PasswordHashInvalidError = _TelethonStubError  # type: ignore[misc, assignment]
     PeerIdInvalidError = _TelethonStubError  # type: ignore[misc, assignment]
     PhoneCodeExpiredError = _TelethonStubError  # type: ignore[misc, assignment]
@@ -96,6 +99,15 @@ except ImportError:  # pragma: no cover
 def has_telethon_proxy_backend() -> bool:
     """Telethon ignores proxy= unless python-socks is installed."""
     return HAS_PYTHON_SOCKS
+
+
+def has_main_webview_support() -> bool:
+    """Returns True if the installed Telethon layer includes RequestMainWebViewRequest."""
+    return bool(
+        HAS_TELETHON
+        and functions is not None
+        and hasattr(functions.messages, "RequestMainWebViewRequest")
+    )
 
 
 try:
@@ -1033,6 +1045,15 @@ class TelethonAuth:
                     or "PEER_ID_INVALID" in str(exc).upper()
                 )
 
+            def _res_has_sp(wv_res: Any) -> bool:
+                raw_u = extract_init_data_from_url(getattr(wv_res, "url", "") or "")
+                return bool(
+                    "hash=" in raw_u
+                    and "auth_date=" in raw_u
+                    and _init_data_has_start_param(raw_u, sp)
+                )
+
+            started_bot = False
             if mode == "bot_start" and hasattr(functions.messages, "StartBotRequest"):
                 try:
                     await client(
@@ -1042,10 +1063,13 @@ class TelethonAuth:
                             start_param=sp,
                         )
                     )
+                    started_bot = True
                 except Exception as start_err:
                     if allow_peer_retry and _is_peer_err(start_err):
                         raise
-                    log.debug(f"StartBotRequest note before WebView launch: {start_err}")
+                    log.warning(f"StartBotRequest before referral WebView failed: {start_err}")
+
+            last_wv = None
 
             if (
                 mode == "named_app"
@@ -1055,7 +1079,7 @@ class TelethonAuth:
                 and hasattr(types, "InputBotAppShortName")
             ):
                 try:
-                    return await client(
+                    app_res = await client(
                         functions.messages.RequestAppWebViewRequest(
                             peer=active_peer,
                             app=types.InputBotAppShortName(
@@ -1067,14 +1091,18 @@ class TelethonAuth:
                             start_param=sp,
                         )
                     )
+                    last_wv = app_res
+                    if _res_has_sp(app_res):
+                        return app_res
                 except Exception as app_err:
                     if allow_peer_retry and _is_peer_err(app_err):
                         raise
-                    log.debug(f"RequestAppWebViewRequest fallback -> MainWebView: {app_err}")
+                    log.warning(f"RequestAppWebViewRequest failed (trying MainWebView): {app_err}")
 
             if hasattr(functions.messages, "RequestMainWebViewRequest"):
+                # Attempt 1: MainWebView with bot peer (standard ?startapp= link launch)
                 try:
-                    return await client(
+                    main_res = await client(
                         functions.messages.RequestMainWebViewRequest(
                             peer=active_peer,
                             bot=bot_user,
@@ -1082,10 +1110,64 @@ class TelethonAuth:
                             start_param=sp,
                         )
                     )
+                    last_wv = main_res
+                    if _res_has_sp(main_res):
+                        return main_res
+                    log.warning("RequestMainWebViewRequest(peer=bot) returned initData without start_param; retrying with InputPeerSelf.")
                 except Exception as main_err:
                     if allow_peer_retry and _is_peer_err(main_err):
                         raise
-                    log.debug(f"RequestMainWebViewRequest fallback -> RequestWebView: {main_err}")
+                    log.warning(f"RequestMainWebViewRequest(peer=bot) failed: {main_err}")
+
+                # Attempt 2: MainWebView with InputPeerSelf (link opened outside bot chat)
+                if types is not None and hasattr(types, "InputPeerSelf"):
+                    try:
+                        self_res = await client(
+                            functions.messages.RequestMainWebViewRequest(
+                                peer=types.InputPeerSelf(),
+                                bot=bot_user,
+                                platform=norm_plat,
+                                start_param=sp,
+                            )
+                        )
+                        last_wv = self_res
+                        if _res_has_sp(self_res):
+                            return self_res
+                    except Exception as self_err:
+                        log.warning(f"RequestMainWebViewRequest(peer=self) failed: {self_err}")
+
+                # Attempt 3: Start bot chat first (for brand-new accounts that never opened @MyAgeApp), then MainWebView
+                if not started_bot and hasattr(functions.messages, "StartBotRequest"):
+                    try:
+                        await client(
+                            functions.messages.StartBotRequest(
+                                bot=bot_user,
+                                peer=active_peer,
+                                start_param=sp,
+                            )
+                        )
+                        started_bot = True
+                        retry_res = await client(
+                            functions.messages.RequestMainWebViewRequest(
+                                peer=active_peer,
+                                bot=bot_user,
+                                platform=norm_plat,
+                                start_param=sp,
+                            )
+                        )
+                        last_wv = retry_res
+                        if _res_has_sp(retry_res):
+                            return retry_res
+                    except Exception as retry_err:
+                        log.warning(f"StartBot + RequestMainWebViewRequest retry failed: {retry_err}")
+            else:
+                log.warning(
+                    "Installed Telethon version does not support RequestMainWebViewRequest — "
+                    "run 'pip install -U telethon' so ?startapp= referrals can embed start_param."
+                )
+
+            if last_wv is not None:
+                return last_wv
 
             return await client(
                 functions.messages.RequestWebViewRequest(
@@ -1220,7 +1302,12 @@ class TelethonAuth:
         return data
 
     async def join_channel(self, channel_link_or_username: str) -> bool:
-        """Joins a Telegram channel/chat via MTProto safely inside session lock & proxy guard."""
+        """
+        Joins a Telegram channel, supergroup, private invite (+HASH / joinchat/HASH),
+        or starts a Telegram bot (?start=...) via MTProto safely inside session lock
+        & proxy guard. Handles UserAlreadyParticipantError and InviteRequestSentError
+        as success.
+        """
         if not HAS_TELETHON or not self.is_configured:
             return False
         if self.use_proxy and self._raw_proxy_url and not HAS_PYTHON_SOCKS:
@@ -1230,13 +1317,13 @@ class TelethonAuth:
             )
             return False
 
-        link = channel_link_or_username.strip()
-        if "t.me/" in link:
-            slug = link.split("t.me/")[1].split("/")[0].split("?")[0].strip()
-        else:
-            slug = link.lstrip("@").strip()
-        if not slug:
+        target = parse_telegram_join_target(channel_link_or_username)
+        if not target:
+            log.debug(f"Skipping non-joinable Telegram link: {channel_link_or_username}")
             return False
+
+        kind = target["kind"]
+        label = target.get("username") or f"+{target.get('hash', '')[:8]}"
 
         session_lock = _get_session_lock(self._session_lock_key())
         async with session_lock:
@@ -1249,30 +1336,82 @@ class TelethonAuth:
                 try:
                     await client.connect()
                     if not await client.is_user_authorized():
+                        log.warning(f"Cannot join Telegram target '{label}': session unauthorized/revoked.")
                         return False
 
                     from telethon.tl.functions.channels import JoinChannelRequest
                     from telethon.tl.functions.messages import ImportChatInviteRequest
 
-                    log.info(f"Joining Telegram channel: {slug}...")
+                    log.info(f"Joining Telegram {kind}: {label}...")
                     try:
-                        if slug.startswith("+") or slug.startswith("joinchat/"):
-                            clean_hash = slug.replace("+", "").replace("joinchat/", "")
-                            await client(ImportChatInviteRequest(clean_hash))
+                        if kind == "invite":
+                            await client(ImportChatInviteRequest(target["hash"]))
+                        elif kind == "bot":
+                            peer = await client.get_input_entity(target["username"])
+                            bot_user = self._to_input_user(peer)
+                            await client(
+                                functions.messages.StartBotRequest(
+                                    bot=bot_user,
+                                    peer=peer,
+                                    start_param=target["start_param"],
+                                )
+                            )
+                        elif kind == "bot_app":
+                            peer = await client.get_input_entity(target["username"])
+                            bot_user = self._to_input_user(peer)
+                            if hasattr(functions.messages, "RequestMainWebViewRequest"):
+                                await client(
+                                    functions.messages.RequestMainWebViewRequest(
+                                        peer=peer,
+                                        bot=bot_user,
+                                        platform=_normalize_webview_platform(self.platform),
+                                        start_param=target["start_param"],
+                                    )
+                                )
+                            else:
+                                await client(
+                                    functions.messages.StartBotRequest(
+                                        bot=bot_user,
+                                        peer=peer,
+                                        start_param=target["start_param"],
+                                    )
+                                )
                         else:
-                            entity = await client.get_entity(slug)
-                            await client(JoinChannelRequest(entity))
+                            entity = await client.get_entity(target["username"])
+                            if getattr(entity, "bot", False):
+                                peer = await client.get_input_entity(entity)
+                                bot_user = self._to_input_user(peer)
+                                await client(
+                                    functions.messages.StartBotRequest(
+                                        bot=bot_user,
+                                        peer=peer,
+                                        start_param="",
+                                    )
+                                )
+                            else:
+                                await client(JoinChannelRequest(entity))
                     except UserAlreadyParticipantError:
-                        log.info(f"Already a member of channel: {slug}")
+                        log.info(f"Already a member of Telegram target: {label}")
+                        return True
+                    except InviteRequestSentError:
+                        log.info(f"✅ Sent join request to Telegram channel: {label}")
                         return True
 
-                    log.info(f"✅ Joined Telegram channel: {slug}")
+                    exported = _export_string_session(getattr(client, "session", None))
+                    if exported and exported != self.session_str:
+                        self.latest_session_str = exported
+                        self.session_str = exported
+
+                    log.info(f"✅ Joined Telegram {kind}: {label}")
                     return True
                 except _REVOKED_ERRORS as e:
                     log.error(f"Channel join failed: session revoked ({e.__class__.__name__}).")
                     return False
+                except FloodWaitError as e:
+                    log.warning(f"Telegram FloodWait joining {label}: wait {e.seconds}s.")
+                    return False
                 except Exception as e:
-                    log.warning(f"Could not join channel {slug}: {e}")
+                    log.warning(f"Could not join Telegram target {label}: {e}")
                     return False
                 finally:
                     try:
@@ -1355,6 +1494,7 @@ async def _bootstrap_and_extract_post_login(
 
     init_data: Optional[str] = None
     bot_peer_meta: Optional[Dict[str, int]] = None
+    webview_err: Optional[str] = None
     try:
         wv_res = await TelethonAuth.request_myage_webview(
             client,
@@ -1366,12 +1506,21 @@ async def _bootstrap_and_extract_post_login(
         else:
             init_data = wv_res
     except Exception as e:
+        webview_err = str(e)
         log.warning(f"Telegram login succeeded, but RequestWebView failed: {e}")
 
     expected_sp = parsed_ref.get("start_param") if parsed_ref else None
     referral_param_embedded = bool(
         effective_invite and init_data and _init_data_has_start_param(init_data, expected_sp)
     )
+    referral_error: Optional[str] = None
+    if effective_invite and not referral_param_embedded:
+        if parsed_ref and parsed_ref.get("mode") == "main_app" and not has_main_webview_support():
+            referral_error = "Telethon on server is too old (missing RequestMainWebViewRequest) — run: pip install -U telethon"
+        elif webview_err:
+            referral_error = webview_err
+        else:
+            referral_error = "Telegram did not embed start_param into WebView initData"
 
     session_str = _export_string_session(getattr(client, "session", None)) or ""
     if tg_id is not None and session_str and session_dir:
@@ -1402,6 +1551,7 @@ async def _bootstrap_and_extract_post_login(
         "referral_invite_used": effective_invite if referral_param_embedded else None,
         "referral_param_embedded": referral_param_embedded,
         "referral_blocked_reason": referral_blocked_reason,
+        "referral_error": referral_error,
     }
 
 
