@@ -12,8 +12,11 @@ import httpx
 
 from core.auth import (
     HAS_TELETHON,
+    TelethonAuth,
     TelethonOTPLogin,
     TelethonSessionImporter,
+    cleanup_orphan_sqlite_sessions,
+    find_orphan_sqlite_sessions,
     has_main_webview_support,
     has_telethon_proxy_backend,
     normalize_device_profile,
@@ -22,6 +25,7 @@ from core.auth import (
     resolve_default_telethon_platform,
     resolve_telethon_app_creds,
     test_proxy_connectivity,
+    wipe_account_sqlite_session,
 )
 from core.logger import log
 from core.utils import (
@@ -31,6 +35,7 @@ from core.utils import (
     atomic_write_json,
     clear_account_auth_cooldowns,
     clear_account_channel_cooldowns,
+    clear_account_cooldowns,
     collect_existing_tg_ids,
     default_config,
     extract_init_data_from_url,
@@ -856,6 +861,10 @@ class TelegramHub:
                 route_row.append({"text": "🌐 Use HTTP Proxy for TG", "callback_data": "auth_tg_use_http"})
             keyboard.append(route_row)
 
+        orphans = find_orphan_sqlite_sessions(config, session_dir="sessions")
+        orphan_lbl = f"🧹 Clean Orphan Sessions ({len(orphans)})" if orphans else "🧹 Clean Orphan Sessions"
+        keyboard.append([{"text": orphan_lbl, "callback_data": "clean_orphan_sessions"}])
+
         keyboard.append([
             {"text": "◀ Back to Settings", "callback_data": "view_settings"},
             {"text": "🏠 Main Hub", "callback_data": "view_main"},
@@ -907,16 +916,24 @@ class TelegramHub:
             return self.render_main_view(config)
 
         acc_name = html.escape(acc.get("name", "Account"))
+        has_tg = bool((acc.get("telethon") or {}).get("session_str"))
         lines = [
             "⚠️ <b>Remove Account?</b>\n",
-            f"Are you sure you want to remove <b>{acc_name}</b> from <code>config.json</code>?",
+            f"Removing <b>{acc_name}</b> will:\n"
+            "• Delete it from <code>config.json</code>\n"
+            "• Delete its local <code>sessions/tg_*.session</code> files\n"
+            "• Clear its entries from <code>sessions/cooldowns.json</code>\n"
+            "• Keep <code>sessions/wallets.json</code> safely untouched\n",
         ]
-        keyboard = [
-            [
-                {"text": "✅ Yes, Remove", "callback_data": "confirm_delete_yes"},
-                {"text": "◀ Cancel", "callback_data": "view_settings"},
-            ]
+        if has_tg:
+            lines.append("<i>Tip: choose <b>Remove &amp; Log Out TG</b> to also terminate this device inside Telegram Settings → Devices.</i>")
+
+        keyboard: List[List[Dict[str, str]]] = [
+            [{"text": "✅ Remove + Delete Local Session", "callback_data": "confirm_delete_yes"}],
         ]
+        if has_tg:
+            keyboard.append([{"text": "🚪 Remove & Log Out TG Device", "callback_data": "confirm_delete_logout"}])
+        keyboard.append([{"text": "◀ Cancel", "callback_data": "view_settings"}])
         return "\n".join(lines), keyboard
 
     def _resolve_add_flow_state(self, config: Dict[str, Any]) -> Dict[str, Any]:
@@ -1600,18 +1617,84 @@ class TelegramHub:
                 await self.answer_callback_query(cb_id)
                 await self.update_dashboard()
 
-        elif data == "confirm_delete_yes":
+        elif data in ("confirm_delete_yes", "confirm_delete_logout"):
+            logout_tg = data == "confirm_delete_logout"
             cfg = self.load_config()
             accs = cfg.get("accounts", [])
             idx, acc = self._get_selected_account(cfg)
+            notice_msg = "Account removed."
             if acc:
                 removed = accs.pop(idx)
-                self.account_summaries.pop(removed.get("name", ""), None)
+                removed_name = removed.get("name", "Account")
+                tg = removed.get("telethon") if isinstance(removed.get("telethon"), dict) else {}
+                rem_uid = tg.get("tg_id")
+                if rem_uid is None:
+                    rem_uid = extract_tg_user_id(removed.get("init_data", ""))
+
+                logout_note = ""
+                if logout_tg and tg.get("session_str") and HAS_TELETHON:
+                    api_id, api_hash = resolve_telethon_app_creds(cfg, account_cfg=removed)
+                    mt_proxy, use_mt = resolve_account_telethon_proxy(removed)
+                    if api_id and api_hash:
+                        auth_helper = TelethonAuth(
+                            api_id=api_id,
+                            api_hash=api_hash,
+                            session_str=tg.get("session_str"),
+                            session_file=tg.get("session_file"),
+                            phone=tg.get("phone"),
+                            tg_id=rem_uid,
+                            proxy=mt_proxy if use_mt else None,
+                            platform=removed.get("platform", "tdesktop"),
+                            use_proxy=bool(use_mt and mt_proxy),
+                            device_profile=tg.get("device"),
+                            bot_peer=tg.get("bot_peer"),
+                        )
+                        try:
+                            ok_out, out_st = await asyncio.wait_for(auth_helper.logout_session(), timeout=15.0)
+                            if ok_out:
+                                logout_note = " · TG device logged out ✅"
+                            else:
+                                logout_note = f" · TG logout skipped ({out_st})"
+                        except Exception as out_err:
+                            logout_note = f" · TG logout skipped ({type(out_err).__name__})"
+
+                self.account_summaries.pop(removed_name, None)
                 self.save_config(cfg)
+
+                wiped_cnt = wipe_account_sqlite_session(
+                    tg_id=rem_uid,
+                    phone=tg.get("phone"),
+                    session_dir="sessions",
+                    session_file=tg.get("session_file"),
+                    session_str=tg.get("session_str"),
+                )
+                clear_account_cooldowns(
+                    account_key_for_config(removed),
+                    cooldown_file=self.COOLDOWN_FILE,
+                    fallback_name_key=f"name:{removed_name}",
+                )
                 self.selected_account_idx = max(0, min(idx, len(accs) - 1)) if accs else 0
+                sess_note = f" · deleted {wiped_cnt} session file(s)" if wiped_cnt > 0 else ""
+                notice_msg = f"Removed {removed_name}"
+                self._last_notice = (
+                    f"🗑️ <i>Removed <b>{html.escape(removed_name)}</b>{sess_note}{html.escape(logout_note)} "
+                    "(wallets.json preserved).</i>"
+                )
             self.active_view = "main"
             self._save_state()
-            await self.answer_callback_query(cb_id, "Account removed.")
+            await self.answer_callback_query(cb_id, notice_msg)
+            await self.update_dashboard()
+
+        elif data == "clean_orphan_sessions":
+            cfg = self.load_config()
+            removed_files = cleanup_orphan_sqlite_sessions(cfg, session_dir="sessions")
+            if removed_files:
+                toast = f"Cleaned {len(removed_files)} orphan session file(s)!"
+                self._last_notice = f"🧹 <i>Deleted {len(removed_files)} orphan session file(s) from <code>sessions/</code>.</i>"
+            else:
+                toast = "No orphan session files found."
+                self._last_notice = "🧹 <i>No orphan <code>tg_*.session</code> files found — sessions folder is clean.</i>"
+            await self.answer_callback_query(cb_id, toast)
             await self.update_dashboard()
 
         elif data == "proxy_remove":

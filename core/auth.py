@@ -14,6 +14,7 @@ from core.logger import log
 from core.utils import (
     _clean_secret,
     extract_init_data_from_url,
+    extract_tg_user_id,
     load_env_file,
     normalize_proxy_url,
     parse_myage_invite_link,
@@ -690,8 +691,12 @@ def wipe_account_sqlite_session(
     phone: Optional[str] = None,
     session_dir: str = "sessions",
     session_file: Optional[str] = None,
-) -> None:
-    """Removes any stale local SQLite .session files before writing a brand-new login session."""
+    session_str: Optional[str] = None,
+) -> int:
+    """
+    Removes any local SQLite .session files (and journal/wal/shm sidecars) belonging to
+    an account. Returns the number of files deleted. Never touches wallets.json.
+    """
     candidates: List[str] = []
     if session_file:
         candidates.append(session_file)
@@ -701,15 +706,102 @@ def wipe_account_sqlite_session(
         digits = re.sub(r"\D", "", str(phone))
         if digits:
             candidates.append(os.path.join(session_dir, f"tg_phone_{digits}"))
+    if session_str and session_dir:
+        fp = hashlib.sha256(str(session_str).encode("utf-8", errors="replace")).hexdigest()[:12]
+        candidates.append(os.path.join(session_dir, f"tg_{fp}"))
+
+    removed = 0
+    seen_paths: set[str] = set()
     for base in candidates:
         base_no_ext = base[:-8] if base.endswith(".session") else base
         for ext in ("", ".session", ".session-journal", ".session-wal", ".session-shm"):
             p = f"{base_no_ext}{ext}" if ext else base
-            if os.path.exists(p):
+            if not p or p in seen_paths:
+                continue
+            seen_paths.add(p)
+            if os.path.isfile(p):
                 try:
                     os.remove(p)
+                    removed += 1
                 except OSError:
                     pass
+    return removed
+
+
+def find_orphan_sqlite_sessions(
+    config: Dict[str, Any],
+    session_dir: str = "sessions",
+) -> List[str]:
+    """
+    Returns absolute/relative paths to orphaned tg_*.session* files in session_dir
+    that do not belong to any account currently listed in config['accounts'].
+    Never matches wallets.json, hub_state.json, cooldowns.json, or non-tg_ files.
+    """
+    if not session_dir or not os.path.isdir(session_dir):
+        return []
+
+    active_stems: set[str] = set()
+    for acc in (config or {}).get("accounts") or []:
+        if not isinstance(acc, dict):
+            continue
+        tg = acc.get("telethon") if isinstance(acc.get("telethon"), dict) else {}
+        uid = tg.get("tg_id")
+        if uid is None:
+            uid = extract_tg_user_id(acc.get("init_data", ""))
+        if uid is not None:
+            try:
+                active_stems.add(f"tg_{int(uid)}")
+            except (TypeError, ValueError):
+                pass
+        phone = tg.get("phone")
+        if phone:
+            digits = re.sub(r"\D", "", str(phone))
+            if digits:
+                active_stems.add(f"tg_phone_{digits}")
+        sess_str = tg.get("session_str")
+        if sess_str:
+            fp = hashlib.sha256(str(sess_str).encode("utf-8", errors="replace")).hexdigest()[:12]
+            active_stems.add(f"tg_{fp}")
+        sess_file = tg.get("session_file")
+        if sess_file:
+            base = os.path.basename(str(sess_file))
+            stem = base[:-8] if base.endswith(".session") else base
+            if stem:
+                active_stems.add(stem)
+
+    orphans: List[str] = []
+    valid_suffixes = (".session", ".session-journal", ".session-wal", ".session-shm")
+    try:
+        entries = sorted(os.listdir(session_dir))
+    except OSError:
+        return []
+    for fname in entries:
+        if not fname.startswith("tg_"):
+            continue
+        matched_suffix = next((suf for suf in valid_suffixes if fname.endswith(suf)), None)
+        if not matched_suffix:
+            continue
+        stem = fname[: -len(matched_suffix)]
+        if stem and stem not in active_stems:
+            full_path = os.path.join(session_dir, fname)
+            if os.path.isfile(full_path):
+                orphans.append(full_path)
+    return orphans
+
+
+def cleanup_orphan_sqlite_sessions(
+    config: Dict[str, Any],
+    session_dir: str = "sessions",
+) -> List[str]:
+    """Deletes orphaned tg_*.session* files not linked to any account in config."""
+    removed: List[str] = []
+    for path in find_orphan_sqlite_sessions(config, session_dir=session_dir):
+        try:
+            os.remove(path)
+            removed.append(os.path.basename(path))
+        except OSError:
+            pass
+    return removed
 
 
 def _resolve_sqlite_path(
@@ -1418,6 +1510,37 @@ class TelethonAuth:
                         await client.disconnect()
                     except Exception:
                         pass
+
+    async def logout_session(self) -> Tuple[bool, str]:
+        """
+        Cleanly terminates this bot session on Telegram's server (Settings -> Devices)
+        inside the per-session lock & proxy guard before deleting local session files.
+        Returns (ok, status_label).
+        """
+        if not HAS_TELETHON or not self.is_configured:
+            return False, "not_configured"
+        if self.use_proxy and self._raw_proxy_url and not HAS_PYTHON_SOCKS:
+            return False, "missing_proxy_dep"
+
+        session_lock = _get_session_lock(self._session_lock_key())
+        async with session_lock:
+            client = self._build_client()
+            try:
+                await client.connect()
+                if not await client.is_user_authorized():
+                    return True, "already_logged_out"
+                ok = await client.log_out()
+                return (True, "logged_out") if ok else (False, "logout_rejected")
+            except _REVOKED_ERRORS:
+                return True, "already_logged_out"
+            except Exception as e:
+                log.warning(f"Telegram session logout note for {self.phone or 'account'}: {e}")
+                return False, str(e)
+            finally:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
 
 
 def _init_data_has_start_param(

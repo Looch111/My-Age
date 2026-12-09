@@ -822,6 +822,28 @@ def clear_account_channel_cooldowns(
         atomic_write_json(cooldown_file, data)
 
 
+def clear_account_cooldowns(
+    account_key: str,
+    cooldown_file: str = "sessions/cooldowns.json",
+    fallback_name_key: Optional[str] = None,
+) -> bool:
+    """Removes all persisted cooldown entries for a deleted account from cooldowns.json."""
+    if not cooldown_file or not os.path.exists(cooldown_file):
+        return False
+    data = load_cooldowns(cooldown_file)
+    changed = False
+    keys = [str(account_key)]
+    if fallback_name_key and str(fallback_name_key) not in keys:
+        keys.append(str(fallback_name_key))
+    for k in keys:
+        if k in data:
+            data.pop(k, None)
+            changed = True
+    if changed:
+        atomic_write_json(cooldown_file, data)
+    return changed
+
+
 def parse_telegram_join_target(raw_link: Optional[str]) -> Optional[Dict[str, str]]:
     """
     Parses a Telegram channel/group/bot URL or @username into a structured join target:
