@@ -475,24 +475,36 @@ class TelegramHub:
 
         synced_points: List[int] = []
         synced_diffs: List[int] = []
+        eligible_count = 0
         for i, acc in enumerate(accounts):
             acc_name = acc.get("name", f"Account #{i + 1}")
             s = self.account_summaries.get(acc_name, {})
             if isinstance(s.get("final_points"), int):
                 synced_points.append(s["final_points"])
                 synced_diffs.append(int(s.get("points_diff") or 0))
+            elig_snap = normalize_eligibility_snapshot(s.get("eligibility") or acc.get("eligibility"))
+            if elig_snap and elig_snap.get("eligible"):
+                eligible_count += 1
 
-        totals_part = ""
+        header_lines = [
+            f"⚡ <b>MY AGE HUB</b> · {status_icon}",
+            "━━━━━━━━━━━━━━━━━━",
+        ]
         if synced_points:
             tot_age = sum(synced_points)
             tot_diff = sum(synced_diffs)
             diff_str = f" (+{tot_diff:,})" if tot_diff > 0 else (f" ({tot_diff:,})" if tot_diff < 0 else "")
-            totals_part = f" · 💰 <code>{tot_age:,} AGE{diff_str}</code>"
+            header_lines.append(f"💰 <code>{tot_age:,} AGE{diff_str}</code>")
 
-        return [
-            f"⚡ <b>MY AGE HUB</b> · {status_icon}",
-            f"👥 {total_accs} Account{'s' if total_accs != 1 else ''}{totals_part}\n",
-        ]
+        if total_accs > 0:
+            elig_badge = " ✅" if eligible_count == total_accs else ""
+            header_lines.append(
+                f"👥 {total_accs} Account{'s' if total_accs != 1 else ''} · 🎯 {eligible_count}/{total_accs} Eligible{elig_badge}\n"
+            )
+        else:
+            header_lines.append("👥 0 Accounts\n")
+
+        return header_lines
 
     def _render_hub_footer(self, accounts: List[Dict[str, Any]]) -> List[str]:
         if not accounts:
@@ -607,7 +619,7 @@ class TelegramHub:
             elig_compact = elig_raw.replace("⏳ Needs: ", "⏳ ").replace(" friend", " ref")
 
             disabled_tag = " · <i>Disabled</i>" if not acc.get("enabled", True) else ""
-            title_idx = f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else ""
+            title_idx = f"  <code>{idx + 1}/{total_accs}</code>" if total_accs > 1 else ""
             lines.append(f"👤 <b>{safe_name}</b>{title_idx}{disabled_tag}")
 
             card_rows = [
@@ -628,7 +640,7 @@ class TelegramHub:
                 card_rows.append(f"⚠️ <b>Error:</b> <code>{html.escape(summary['last_error'])}</code>")
             card_rows.append(f"🌐 <b>Proxy:</b> {proxy_str}")
 
-            lines.append("<blockquote>\n" + "\n".join(card_rows) + "\n</blockquote>\n")
+            lines.append("<blockquote>" + "\n".join(card_rows) + "</blockquote>\n")
 
         if self._last_notice:
             lines.append(f"{self._last_notice}\n")
