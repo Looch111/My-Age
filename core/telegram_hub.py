@@ -392,12 +392,12 @@ class TelegramHub:
     @staticmethod
     def _format_vault_status(summary: Dict[str, Any], short: bool = False) -> str:
         if not summary or ("final_points" not in summary and not summary.get("last_error")):
-            return "⏳" if short else "Not synced yet"
+            return "⏳" if short else "Not synced"
 
         claimed_amt = int(summary.get("vault_claimed_amt") or 0)
         if summary.get("vault_claimed") or summary.get("vault_status") == "claimed":
             if claimed_amt > 0:
-                return f"🏦 +{claimed_amt:,} ✅" if short else f"Claimed (+{claimed_amt:,} AGE) ✅"
+                return f"🏦 +{claimed_amt:,} ✅" if short else f"Claimed +{claimed_amt:,} ✅"
             return "🏦 ✅" if short else "Claimed ✅"
 
         v_status = summary.get("vault_status")
@@ -407,20 +407,20 @@ class TelegramHub:
             if isinstance(full_ts, (int, float)):
                 rem = max(0.0, float(full_ts) - time.time())
                 if rem <= 0:
-                    return "🏦 Ready" if short else "100% Ready (claims next run)"
+                    return "🏦 Ready" if short else "Ready (next run)"
                 pct = summary.get("vault_fill_pct")
                 if isinstance(dur, (int, float)) and dur > 0:
                     elapsed = max(0.0, dur - rem)
                     pct = min(99, max(0, int((elapsed * 100) // dur)))
                 rem_txt = format_duration_short(rem)
                 pct_txt = f"{int(pct)}%" if pct is not None else "Filling"
-                return f"🏦 {pct_txt} ({rem_txt})" if short else f"Filling {pct_txt} (~{rem_txt} left)"
+                return f"🏦 {pct_txt} ({rem_txt})" if short else f"Filling {pct_txt} (~{rem_txt})"
             return "🏦 Filling" if short else "Filling..."
 
         if v_status == "ready":
-            return "🏦 Ready" if short else "Ready (claims next run)"
+            return "🏦 Ready" if short else "Ready (next run)"
         if v_status == "empty":
-            return "🏦 Empty" if short else "Empty (0 AGE yet)"
+            return "🏦 Empty" if short else "Empty"
         return "🏦 …" if short else "Accumulating..."
 
     @staticmethod
@@ -433,12 +433,13 @@ class TelegramHub:
         if not overview_rows:
             return []
         heading = "📋 <b>All Accounts</b>"
-        full_section = [heading, *overview_rows, ""]
+        full_block = "<blockquote>\n" + "\n".join(overview_rows) + "\n</blockquote>"
+        full_section = [heading, full_block, ""]
         full_len = sum(len(x) + 1 for x in full_section)
         if fixed_chars + full_len <= max_chars:
             return full_section
 
-        budget = max(120, max_chars - fixed_chars - len(heading) - 96)
+        budget = max(120, max_chars - fixed_chars - len(heading) - 130)
         start = end = max(0, min(selected_idx, len(overview_rows) - 1))
         used = len(overview_rows[start])
         while True:
@@ -455,7 +456,8 @@ class TelegramHub:
                 break
 
         note = f"<i>(Showing {start + 1}–{end + 1} of {len(overview_rows)} · Prev/Next to scroll)</i>"
-        return [heading, *overview_rows[start : end + 1], note, ""]
+        sliced_block = "<blockquote>\n" + "\n".join(overview_rows[start : end + 1]) + "\n</blockquote>"
+        return [heading, sliced_block, note, ""]
 
     def _render_hub_header(self, accounts: List[Dict[str, Any]]) -> List[str]:
         total_accs = len(accounts)
@@ -469,7 +471,7 @@ class TelegramHub:
         elif self.is_in_quiet_hours:
             status_icon = "😴 Quiet Hours"
         else:
-            status_icon = "🟢 24/7 Active"
+            status_icon = "🟢 Active"
 
         synced_points: List[int] = []
         synced_diffs: List[int] = []
@@ -480,21 +482,21 @@ class TelegramHub:
                 synced_points.append(s["final_points"])
                 synced_diffs.append(int(s.get("points_diff") or 0))
 
-        totals_txt = ""
+        totals_part = ""
         if synced_points:
             tot_age = sum(synced_points)
             tot_diff = sum(synced_diffs)
             diff_str = f" (+{tot_diff:,})" if tot_diff > 0 else (f" ({tot_diff:,})" if tot_diff < 0 else "")
-            totals_txt = f" · 💰 {tot_age:,} AGE{diff_str}"
+            totals_part = f" · 💰 <code>{tot_age:,} AGE{diff_str}</code>"
 
         return [
-            "⚡ <b>MY AGE AUTOMATION HUB</b>",
-            f"{status_icon} · {total_accs} Account{'s' if total_accs != 1 else ''}{totals_txt}\n",
+            f"⚡ <b>MY AGE HUB</b> · {status_icon}",
+            f"👥 {total_accs} Account{'s' if total_accs != 1 else ''}{totals_part}\n",
         ]
 
     def _render_hub_footer(self, accounts: List[Dict[str, Any]]) -> List[str]:
         if not accounts:
-            countdown_str = "Waiting for account"
+            countdown_str = "Standby"
         elif self.next_run_timestamp and not self.daemon_paused:
             diff = max(0, int(self.next_run_timestamp - time.time()))
             hours, remainder = divmod(diff, 3600)
@@ -503,10 +505,9 @@ class TelegramHub:
         else:
             countdown_str = "Paused" if self.daemon_paused else "Standby"
 
-        now_str = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+        now_str = datetime.now(timezone.utc).strftime("%H:%M UTC")
         return [
-            f"⏱ <b>Next auto run:</b> <code>{countdown_str}</code>",
-            f"🔄 <b>Last synced:</b> <code>{now_str}</code>",
+            f"⏱ Next: <code>{countdown_str}</code> · 🕒 <code>{now_str}</code>",
         ]
 
     def render_main_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
@@ -516,8 +517,12 @@ class TelegramHub:
         lines = self._render_hub_header(accounts)
 
         if not accounts:
-            lines.append("⚠️ <i>No accounts configured yet.</i>\n")
-            lines.append("Tap <b>➕ Add / Update Account</b> below to sign in via Phone + OTP, StringSession, or <code>initData</code>.\n")
+            lines.append(
+                "<blockquote>\n"
+                "⚠️ <i>No accounts configured yet.</i>\n"
+                "Tap <b>➕ Add Account</b> below to sign in via Phone + OTP, StringSession, or <code>initData</code>.\n"
+                "</blockquote>\n"
+            )
         else:
             idx, acc = self._get_selected_account(config)
             acc_name = acc.get("name", f"Account #{idx + 1}")
@@ -530,11 +535,12 @@ class TelegramHub:
                 diff_tail = f" (+{p_diff:,})" if p_diff > 0 else (f" ({p_diff:,})" if p_diff < 0 else "")
                 points_str = f"{points:,} AGE{diff_tail}"
             else:
-                points_str = "Waiting for run..."
+                points_str = "Waiting..."
 
-            if summary and "final_points" in summary:
+            has_synced = bool(summary and "final_points" in summary)
+            if has_synced:
                 day = summary.get("streak_day", 1)
-                streak_str = f"Day {day}/7 ({'Claimed ✅' if summary.get('daily_claimed') else 'Ready'})"
+                streak_str = f"Day {day}/7 ✅" if summary.get("daily_claimed") else f"Day {day}/7 · Ready"
                 vault_str = self._format_vault_status(summary, short=False)
                 h_tot = int(summary.get("hunt_total") if summary.get("hunt_total") is not None else 10)
                 codes_str = f"{summary.get('hunt_found', 0)}/{h_tot} Redeemed" if h_tot > 0 else "Event Ended"
@@ -544,43 +550,45 @@ class TelegramHub:
                     c_badge = "✅" if c_open >= c_tot else "Ready"
                     chests_part = f"🎁 {c_open}/{c_tot} Chests {c_badge}"
                     codes_str = f"{codes_str} · {chests_part}" if h_tot > 0 else chests_part
-                spins_str = f"{summary.get('spins', 0)} completed"
+                spins_str = f"{summary.get('spins', 0)} done"
                 boss_str = html.escape(str(summary.get("boss_status", "Standby")))
             else:
-                streak_str = "Not synced yet"
-                vault_str = "Not synced yet"
-                codes_str = "Not synced yet"
-                spins_str = "Not synced yet"
+                streak_str = "Not synced"
+                vault_str = "Not synced"
+                codes_str = "Not synced"
+                spins_str = "Not synced"
                 boss_str = "Standby"
+                h_tot = 0
+                c_tot = 0
 
             proxy_val = acc.get("proxy")
-            proxy_str = f"🌐 {html.escape(proxy_val.split('@')[-1])}" if proxy_val else "Direct (No Proxy)"
+            proxy_str = f"<code>{html.escape(proxy_val.split('@')[-1])}</code>" if proxy_val else "<i>Direct</i>"
 
             has_telethon = bool((acc.get("telethon") or {}).get("session_str"))
             telethon_revoked = has_telethon and self._is_account_telethon_revoked(acc)
             age_secs = init_data_age_seconds(acc.get("init_data", ""))
             if age_secs is None:
                 if telethon_revoked:
-                    auth_str = "🔴 Telethon Revoked — Settings -> Auth or --login"
+                    auth_str = "🔴 Telethon Revoked"
                 elif has_telethon:
-                    auth_str = "🔴 No initData (Auto-Refresh Ready)"
+                    auth_str = "🔴 No initData (Auto Ready)"
                 else:
                     auth_str = "🔴 No initData"
             else:
                 rem_hours = max(0.0, 24.0 - (age_secs / 3600.0))
                 if rem_hours <= 0.0:
                     if telethon_revoked:
-                        auth_str = "🔴 Telethon Revoked — Settings -> Auth or --login"
+                        auth_str = "🔴 Telethon Revoked"
                     elif has_telethon:
-                        auth_str = "🟡 Expired — Auto-Refresh on next run"
+                        auth_str = "🟡 Auto-Refresh on next run"
                     else:
-                        auth_str = "🔴 Expired — paste initData or run --login"
+                        auth_str = "🔴 Expired (re-link)"
                 elif telethon_revoked:
-                    auth_str = f"🟡 Manual initData ({rem_hours:.1f}h left · Telethon Revoked)"
+                    auth_str = f"🟡 Manual ({rem_hours:.1f}h · Telethon Revoked)"
                 elif has_telethon:
-                    auth_str = f"🟢 Auto-Refresh ({rem_hours:.1f}h TTL left)"
+                    auth_str = f"🟢 Auto ({rem_hours:.1f}h)"
                 else:
-                    auth_str = f"🟡 Manual initData ({rem_hours:.1f}h left)"
+                    auth_str = f"🟡 Manual ({rem_hours:.1f}h)"
 
             wallet_raw = summary.get("wallet") or (acc.get("wallet") or {}).get("address")
             wallet_str = short_wallet_address(wallet_raw)
@@ -590,27 +598,37 @@ class TelegramHub:
             waiting_cnt = max(int(summary.get("friends_waiting") or 0), int(ref_meta.get("friends_waiting") or 0))
             pending_list = ref_meta.get("pending_referees")
             pending_cnt = len(pending_list) if isinstance(pending_list, list) else 0
-            elig_str = format_eligibility_summary(
+            elig_raw = format_eligibility_summary(
                 elig_snap,
                 friends_waiting=waiting_cnt,
                 pending_referrals=pending_cnt,
                 short=False,
             )
+            elig_compact = elig_raw.replace("⏳ Needs: ", "⏳ ").replace(" friend", " ref")
 
-            disabled_tag = " <i>(Disabled)</i>" if not acc.get("enabled", True) else ""
-            lines.append(f"👤 <b>{safe_name}</b>" + (f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else "") + disabled_tag)
-            lines.append(f"├ 💰 <b>Balance:</b> <code>{points_str}</code>")
-            lines.append(f"├ 🔐 <b>Session:</b> {auth_str}")
-            lines.append(f"├ 💎 <b>TON Wallet:</b> <code>{html.escape(wallet_str)}</code>")
-            lines.append(f"├ 🎯 <b>$AGE Eligibility:</b> {html.escape(elig_str)}")
-            lines.append(f"├ 📅 <b>Daily Streak:</b> {streak_str}")
-            lines.append(f"├ 🏦 <b>Vault Drip:</b> {vault_str}")
-            lines.append(f"├ ⏳ <b>Hourglass Codes:</b> {codes_str}")
-            lines.append(f"├ 🎰 <b>Spins:</b> {spins_str}")
-            lines.append(f"├ ⚔️ <b>Boss Status:</b> {boss_str}")
+            disabled_tag = " · <i>Disabled</i>" if not acc.get("enabled", True) else ""
+            title_idx = f" <i>({idx + 1}/{total_accs})</i>" if total_accs > 1 else ""
+            lines.append(f"👤 <b>{safe_name}</b>{title_idx}{disabled_tag}")
+
+            card_rows = [
+                f"💰 <b>Balance:</b> <code>{points_str}</code>",
+                f"🔐 <b>Session:</b> {auth_str}",
+                f"💎 <b>Wallet:</b> <code>{html.escape(wallet_str)}</code>",
+                f"🎯 <b>Eligibility:</b> {html.escape(elig_compact)}",
+                f"📅 <b>Streak:</b> {streak_str}",
+                f"🏦 <b>Vault:</b> {vault_str}",
+                f"🎰 <b>Spins:</b> {spins_str}",
+            ]
+            if has_synced and h_tot == 0 and c_tot == 0 and boss_str == "Event Ended":
+                card_rows.append("⚔️ <b>Events:</b> Event Ended")
+            else:
+                card_rows.append(f"⏳ <b>Hunt:</b> {codes_str}")
+                card_rows.append(f"⚔️ <b>Boss:</b> {boss_str}")
             if summary.get("last_error"):
-                lines.append(f"├ ⚠️ <b>Last Error:</b> <code>{html.escape(summary['last_error'])}</code>")
-            lines.append(f"└ 🌐 <b>Network:</b> {proxy_str}\n")
+                card_rows.append(f"⚠️ <b>Error:</b> <code>{html.escape(summary['last_error'])}</code>")
+            card_rows.append(f"🌐 <b>Proxy:</b> {proxy_str}")
+
+            lines.append("<blockquote>\n" + "\n".join(card_rows) + "\n</blockquote>\n")
 
         if self._last_notice:
             lines.append(f"{self._last_notice}\n")
@@ -620,13 +638,13 @@ class TelegramHub:
         keyboard: List[List[Dict[str, str]]] = []
         if accounts:
             top_btn = (
-                {"text": "⏳ Cycle In Progress...", "callback_data": "noop"}
+                {"text": "⏳ Running...", "callback_data": "noop"}
                 if self.is_running_cycle
                 else {"text": "🔄 Run Now", "callback_data": "run_now"}
             )
             row1 = [top_btn]
             if total_accs > 1:
-                row1.append({"text": f"📋 All Accounts ({total_accs})", "callback_data": "view_overview"})
+                row1.append({"text": f"📋 Accounts ({total_accs})", "callback_data": "view_overview"})
             keyboard.append(row1)
 
             row2 = []
@@ -637,11 +655,11 @@ class TelegramHub:
             keyboard.append(row2)
 
         keyboard.append([
-            {"text": "➕ Add / Update Account", "callback_data": "add_account"},
+            {"text": "➕ Add Account", "callback_data": "add_account"},
             {"text": "📜 Live Logs", "callback_data": "view_logs"},
         ])
 
-        pause_text = "▶️ Resume Daemon" if self.daemon_paused else "⏸️ Pause Daemon"
+        pause_text = "▶️ Resume" if self.daemon_paused else "⏸️ Pause"
         keyboard.append([
             {"text": pause_text, "callback_data": "toggle_pause"},
             {"text": "🔄 Refresh", "callback_data": "refresh_dashboard"},
@@ -711,55 +729,53 @@ class TelegramHub:
 
         acc_name = html.escape(acc.get("name", "Account"))
         s = as_dict(acc.get("settings"))
+        proxy_val = acc.get("proxy")
+        proxy_short = html.escape(proxy_val.split("@")[-1]) if proxy_val else "Direct"
 
         lines = [
-            "⚙️ <b>AUTOMATION SETTINGS</b>",
-            f"👤 {acc_name}\n",
-            "Tap any option below to toggle it on/off:\n",
+            "⚙️ <b>SETTINGS</b>",
+            f"<blockquote>\n👤 <b>{acc_name}</b>\n🌐 <b>Proxy:</b> <code>{proxy_short}</code>\n</blockquote>",
+            "<i>Tap any toggle below:</i>",
         ]
 
         def icon(val: bool) -> str:
-            return "✅ ON" if val else "❌ OFF"
-
-        proxy_val = acc.get("proxy")
-        proxy_short = proxy_val.split("@")[-1] if proxy_val else "None"
-        proxy_label = f"🌐 Proxy: {proxy_short[:16] + '…' if len(proxy_short) > 16 else proxy_short}"
+            return "✅" if val else "❌"
 
         keyboard = [
             [
-                {"text": f"Daily Streak: {icon(s.get('auto_daily', True))}", "callback_data": "tog:auto_daily"},
-                {"text": f"Vault Drip: {icon(s.get('auto_vault', True))}", "callback_data": "tog:auto_vault"},
+                {"text": f"Daily {icon(s.get('auto_daily', True))}", "callback_data": "tog:auto_daily"},
+                {"text": f"Vault {icon(s.get('auto_vault', True))}", "callback_data": "tog:auto_vault"},
             ],
             [
-                {"text": f"Hourglass Hunt: {icon(s.get('auto_hunt_codes', True))}", "callback_data": "tog:auto_hunt_codes"},
-                {"text": f"Spins Wheel: {icon(s.get('auto_spin', True))}", "callback_data": "tog:auto_spin"},
+                {"text": f"Hunt {icon(s.get('auto_hunt_codes', True))}", "callback_data": "tog:auto_hunt_codes"},
+                {"text": f"Spins {icon(s.get('auto_spin', True))}", "callback_data": "tog:auto_spin"},
             ],
             [
-                {"text": f"Quests & Tasks: {icon(s.get('auto_tasks', True))}", "callback_data": "tog:auto_tasks"},
-                {"text": f"Achievements: {icon(s.get('auto_achievements', True))}", "callback_data": "tog:auto_achievements"},
+                {"text": f"Tasks {icon(s.get('auto_tasks', True))}", "callback_data": "tog:auto_tasks"},
+                {"text": f"Achieve {icon(s.get('auto_achievements', True))}", "callback_data": "tog:auto_achievements"},
             ],
             [
-                {"text": f"Name Tag: {icon(s.get('auto_tag', True))}", "callback_data": "tog:auto_tag"},
-                {"text": f"Bio Link: {icon(s.get('auto_bio', True))}", "callback_data": "tog:auto_bio"},
+                {"text": f"Name Tag {icon(s.get('auto_tag', True))}", "callback_data": "tog:auto_tag"},
+                {"text": f"Bio Link {icon(s.get('auto_bio', True))}", "callback_data": "tog:auto_bio"},
             ],
             [
-                {"text": f"Time Tower: {icon(s.get('auto_tower', False))}", "callback_data": "tog:auto_tower"},
-                {"text": f"Boss Raids: {icon(s.get('auto_boss', True))}", "callback_data": "tog:auto_boss"},
+                {"text": f"Tower {icon(s.get('auto_tower', False))}", "callback_data": "tog:auto_tower"},
+                {"text": f"Boss {icon(s.get('auto_boss', True))}", "callback_data": "tog:auto_boss"},
             ],
             [
-                {"text": f"Auto-Wallet: {icon(s.get('auto_wallet', True))}", "callback_data": "tog:auto_wallet"},
-                {"text": f"Auto-Join TG: {icon(s.get('auto_join_channels', True))}", "callback_data": "tog:auto_join_channels"},
+                {"text": f"Wallet {icon(s.get('auto_wallet', True))}", "callback_data": "tog:auto_wallet"},
+                {"text": f"Join TG {icon(s.get('auto_join_channels', True))}", "callback_data": "tog:auto_join_channels"},
             ],
             [
-                {"text": f"Eligibility Check: {icon(s.get('auto_eligibility', True))}", "callback_data": "tog:auto_eligibility"},
-                {"text": "🔍 Check Eligibility", "callback_data": "check_elig_now"},
+                {"text": f"Eligibility {icon(s.get('auto_eligibility', True))}", "callback_data": "tog:auto_eligibility"},
+                {"text": "🔍 Check Elig", "callback_data": "check_elig_now"},
             ],
             [
-                {"text": proxy_label, "callback_data": "view_proxy"},
+                {"text": "🌐 Proxy", "callback_data": "view_proxy"},
                 {"text": "🔐 Auth & Session", "callback_data": "view_auth"},
             ],
             [
-                {"text": "🗑️ Remove Account", "callback_data": "view_confirm_delete"},
+                {"text": "🗑️ Remove", "callback_data": "view_confirm_delete"},
                 {"text": "◀ Back to Hub", "callback_data": "view_main"},
             ],
         ]
@@ -778,9 +794,9 @@ class TelegramHub:
         revoked = has_sess and self._is_account_telethon_revoked(acc)
 
         if not has_sess:
-            tg_state = "⚪ Not linked yet"
+            tg_state = "⚪ Not linked"
         elif revoked:
-            tg_state = "🔴 REVOKED (Re-link required)"
+            tg_state = "🔴 REVOKED"
         else:
             method = tg.get("login_method")
             tg_state = f"🟢 Active ({html.escape(method)})" if method else "🟢 Active"
@@ -789,84 +805,86 @@ class TelegramHub:
         if age_secs is None:
             init_txt = "🔴 Missing"
         elif age_secs >= 86400:
-            init_txt = f"🔴 Expired ({age_secs / 3600:.1f}h old)"
+            init_txt = f"🔴 Expired ({age_secs / 3600:.1f}h)"
         else:
-            init_txt = f"🟢 Valid ({max(0.0, 24.0 - age_secs / 3600):.1f}h left)"
+            init_txt = f"🟢 Valid ({max(0.0, 24.0 - age_secs / 3600):.1f}h)"
 
         dev = normalize_device_profile(tg.get("device"), acc.get("platform", "tdesktop"))
         dev_txt = (
-            f"{html.escape(dev['device_model'])} ({html.escape(dev['system_version'])} · {html.escape(dev['app_version'])})"
+            f"{html.escape(dev['device_model'])} ({html.escape(dev['app_version'])})"
             if dev
-            else "Unpinned (auto-pins on upgrade)"
+            else "Unpinned"
         )
 
         mt_proxy, use_mt = resolve_account_telethon_proxy(acc)
-        mt_host = extract_proxy_host_and_subnet(mt_proxy)[0] if (use_mt and mt_proxy) else "Direct (VPS IP)"
+        mt_host = extract_proxy_host_and_subnet(mt_proxy)[0] if (use_mt and mt_proxy) else "Direct"
         http_proxy = normalize_proxy_url(acc.get("proxy"))
         http_host = extract_proxy_host_and_subnet(http_proxy)[0] if http_proxy else "Direct"
         eff_platform = resolve_default_telethon_platform(acc)
         plat_note = (
-            f"{acc.get('platform', 'tdesktop')} -> {eff_platform} (.env)"
+            f"{acc.get('platform', 'tdesktop')} → {eff_platform}"
             if eff_platform != str(acc.get("platform", "tdesktop")).lower()
             else str(acc.get("platform", "tdesktop"))
         )
 
         ref_meta = as_dict(acc.get("referral"))
         inv_url = ref_meta.get("invite_url") or (self.account_summaries.get(acc.get("name", "")) or {}).get("invite_url")
-        inv_txt = "Cached ✅" if parse_myage_invite_link(inv_url) else "Not synced yet"
+        inv_txt = "Cached ✅" if parse_myage_invite_link(inv_url) else "Not synced"
         ref_by = ref_meta.get("referred_by_name")
 
-        lines = [
-            "🔐 <b>AUTH &amp; TELEGRAM SESSION</b>",
-            f"👤 {acc_name}",
-            f"├ 📱 <b>Phone:</b> <code>{html.escape(str(phone))}</code>",
-            f"├ ⚙️ <b>Client Platform:</b> <code>{html.escape(plat_note)}</code>",
-            f"├ 🛰 <b>Telethon Session:</b> {tg_state}",
-            f"├ 🔑 <b>WebApp initData:</b> {init_txt}",
-            f"├ 💻 <b>Pinned Device:</b> <code>{dev_txt}</code>",
-            f"├ 🔗 <b>Invite Link:</b> {inv_txt}",
+        card_rows = [
+            f"📱 <b>Phone:</b> <code>{html.escape(str(phone))}</code>",
+            f"⚙️ <b>Platform:</b> <code>{html.escape(plat_note)}</code>",
+            f"🛰 <b>Telethon:</b> {tg_state}",
+            f"🔑 <b>initData:</b> {init_txt}",
+            f"💻 <b>Device:</b> <code>{dev_txt}</code>",
+            f"🔗 <b>Invite:</b> {inv_txt}",
         ]
         if ref_by:
-            lines.append(f"├ 🤝 <b>Referred By:</b> <code>{html.escape(str(ref_by))}</code>")
-        lines.extend([
-            f"├ 🛡️ <b>TG MTProto Route:</b> <code>{html.escape(str(mt_host))}</code>",
-            f"└ 🌐 <b>HTTP App Proxy:</b> <code>{html.escape(str(http_host))}</code>\n",
+            card_rows.append(f"🤝 <b>Referred By:</b> <code>{html.escape(str(ref_by))}</code>")
+        card_rows.extend([
+            f"🛡️ <b>TG Route:</b> <code>{html.escape(str(mt_host))}</code>",
+            f"🌐 <b>HTTP Proxy:</b> <code>{html.escape(str(http_host))}</code>",
         ])
+
+        lines = [
+            "🔐 <b>AUTH &amp; SESSION</b>",
+            f"👤 <b>{acc_name}</b>",
+            "<blockquote>\n" + "\n".join(card_rows) + "\n</blockquote>",
+        ]
         if self._last_notice:
-            lines.append(f"{self._last_notice}\n")
+            lines.append(f"\n{self._last_notice}")
         if has_sess and use_mt and mt_proxy and not has_telethon_proxy_backend():
-            lines.append("⚠️ <i><code>python-socks</code> missing on host — proxied TG refresh paused until installed or switched to Direct.</i>\n")
-        else:
-            lines.append("<i>TG MTProto route is locked independently so HTTP failovers never teleport your Telegram session.</i>")
+            lines.append("\n⚠️ <i><code>python-socks</code> missing — proxied TG paused.</i>")
 
         toggle_target = "Android" if str(acc.get("platform", "tdesktop")).lower() != "android" else "Desktop"
         keyboard: List[List[Dict[str, str]]] = [
             [
-                {"text": "📲 Re-Link via Phone + OTP", "callback_data": "auth_start_otp"},
+                {"text": "📲 Phone + OTP", "callback_data": "auth_start_otp"},
                 {"text": "🔑 Paste initData", "callback_data": "auth_paste_init"},
             ],
             [
-                {"text": "🧩 Import StringSession", "callback_data": "auth_import_session"},
+                {"text": "🧩 StringSession", "callback_data": "auth_import_session"},
                 {"text": f"📱 Use {toggle_target}", "callback_data": "auth_toggle_platform"},
             ],
         ]
         if use_mt and mt_proxy:
             keyboard.append([
-                {"text": "🔌 Switch TG to Direct", "callback_data": "auth_tg_direct"},
-                {"text": "🛡️ Change TG Proxy", "callback_data": "auth_tg_proxy_set"},
+                {"text": "🔌 TG Direct", "callback_data": "auth_tg_direct"},
+                {"text": "🛡️ TG Proxy", "callback_data": "auth_tg_proxy_set"},
             ])
         else:
-            route_row = [{"text": "🛡️ Set Custom TG Proxy", "callback_data": "auth_tg_proxy_set"}]
+            route_row = [{"text": "🛡️ Set TG Proxy", "callback_data": "auth_tg_proxy_set"}]
             if http_proxy:
-                route_row.append({"text": "🌐 Use HTTP Proxy for TG", "callback_data": "auth_tg_use_http"})
+                route_row.append({"text": "🌐 Match HTTP", "callback_data": "auth_tg_use_http"})
             keyboard.append(route_row)
 
         orphans = find_orphan_sqlite_sessions(config, session_dir="sessions")
-        orphan_lbl = f"🧹 Clean Orphan Sessions ({len(orphans)})" if orphans else "🧹 Clean Orphan Sessions"
+        orphan_lbl = f"🧹 Clean Orphans ({len(orphans)})" if orphans else "🧹 Clean Orphans"
         keyboard.append([{"text": orphan_lbl, "callback_data": "clean_orphan_sessions"}])
 
         keyboard.append([
-            {"text": "◀ Back to Settings", "callback_data": "view_settings"},
+            {"text": "◀ Settings", "callback_data": "view_settings"},
             {"text": "🏠 Main Hub", "callback_data": "view_main"},
         ])
         return "\n".join(lines), keyboard
@@ -879,35 +897,29 @@ class TelegramHub:
         acc_name = html.escape(acc.get("name", "Account"))
         proxy = acc.get("proxy")
         pool = load_proxy_pool()
+        proxy_disp = f"<code>{html.escape(str(proxy).split('@')[-1])}</code>" if proxy else "<i>Direct (None)</i>"
 
         lines = [
             "🌐 <b>PROXY MANAGEMENT</b>",
-            f"👤 {acc_name}",
-            f"📦 <b>Proxy Pool:</b> {len(pool)} loaded (<code>proxies.txt</code>)\n",
+            f"👤 <b>{acc_name}</b>",
+            "<blockquote>\n"
+            f"🌐 <b>Current:</b> {proxy_disp}\n"
+            f"📦 <b>Pool:</b> {len(pool)} in <code>proxies.txt</code>\n"
+            "</blockquote>",
         ]
-        if proxy:
-            lines.append(f"<b>Current Proxy:</b>\n<code>{html.escape(str(proxy))}</code>\n")
-            lines.append("<i>Change manually, auto-pick from pool, or remove below.</i>")
-        else:
-            lines.append("<b>Proxy:</b> <i>None configured</i>\n")
-            lines.append(
-                "Route this account's traffic through a proxy.\n"
-                "Supported formats:\n"
-                "  • <code>IP:PORT:USER:PASS</code> (Webshare)\n"
-                "  • <code>socks5://user:pass@host:port</code>\n"
-                "  • <code>http://user:pass@host:port</code>\n"
-            )
+        if not proxy:
+            lines.append("<i>Formats: <code>IP:PORT:USER:PASS</code> or <code>socks5://user:pass@host:port</code></i>")
 
         keyboard: List[List[Dict[str, str]]] = []
         if pool:
-            keyboard.append([{"text": f"🎲 Auto-Pick From Pool ({len(pool)})", "callback_data": "proxy_auto_assign"}])
+            keyboard.append([{"text": f"🎲 Auto-Pick Pool ({len(pool)})", "callback_data": "proxy_auto_assign"}])
         keyboard.append([
-            {"text": "✏️ Set Custom Proxy", "callback_data": "proxy_set"},
-            {"text": "➕ Add Pool Proxies", "callback_data": "proxy_pool_add"},
+            {"text": "✏️ Set Proxy", "callback_data": "proxy_set"},
+            {"text": "➕ Add Pool", "callback_data": "proxy_pool_add"},
         ])
         if proxy:
             keyboard.append([{"text": "🗑️ Remove Proxy", "callback_data": "proxy_remove"}])
-        keyboard.append([{"text": "◀ Back to Settings", "callback_data": "view_settings"}])
+        keyboard.append([{"text": "◀ Settings", "callback_data": "view_settings"}])
         return "\n".join(lines), keyboard
 
     def render_confirm_delete_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
@@ -918,21 +930,23 @@ class TelegramHub:
         acc_name = html.escape(acc.get("name", "Account"))
         has_tg = bool((acc.get("telethon") or {}).get("session_str"))
         lines = [
-            "⚠️ <b>Remove Account?</b>\n",
-            f"Removing <b>{acc_name}</b> will:\n"
-            "• Delete it from <code>config.json</code>\n"
-            "• Delete its local <code>sessions/tg_*.session</code> files\n"
-            "• Clear its entries from <code>sessions/cooldowns.json</code>\n"
-            "• Keep <code>sessions/wallets.json</code> safely untouched\n",
+            "⚠️ <b>REMOVE ACCOUNT</b>",
+            f"👤 <b>{acc_name}</b>",
+            "<blockquote>\n"
+            "• Removes entry from <code>config.json</code>\n"
+            "• Deletes <code>sessions/tg_*.session</code>\n"
+            "• Clears cooldowns\n"
+            "• Keeps <code>wallets.json</code> safe ✅\n"
+            "</blockquote>",
         ]
         if has_tg:
-            lines.append("<i>Tip: choose <b>Remove &amp; Log Out TG</b> to also terminate this device inside Telegram Settings → Devices.</i>")
+            lines.append("<i>Use <b>Remove &amp; Log Out TG</b> to also drop this device from Telegram.</i>")
 
         keyboard: List[List[Dict[str, str]]] = [
-            [{"text": "✅ Remove + Delete Local Session", "callback_data": "confirm_delete_yes"}],
+            [{"text": "✅ Remove Local Session", "callback_data": "confirm_delete_yes"}],
         ]
         if has_tg:
-            keyboard.append([{"text": "🚪 Remove & Log Out TG Device", "callback_data": "confirm_delete_logout"}])
+            keyboard.append([{"text": "🚪 Remove & Log Out TG", "callback_data": "confirm_delete_logout"}])
         keyboard.append([{"text": "◀ Cancel", "callback_data": "view_settings"}])
         return "\n".join(lines), keyboard
 
@@ -1010,33 +1024,33 @@ class TelegramHub:
         all_cands = st["all_cands"]
 
         if sel:
-            tag = "auto-picked" if st["mode"] == "auto" else "selected"
+            tag = "auto" if st["mode"] == "auto" else "manual"
             ref_txt = (
-                f"<b>{html.escape(sel['name'])}</b> "
-                f"({sel['friends']}/{sel['friends_need']} friend · {sel['days']}/{sel['days_need']}d · <i>{tag}</i>)"
+                f"<b>{html.escape(self._short_label(sel['name'], 22))}</b> "
+                f"({sel['friends']}/{sel['friends_need']} ref · {tag})"
             )
         elif st["mode"] == "none":
-            ref_txt = "🚫 Direct (No Referral)"
+            ref_txt = "🚫 Direct (No Ref)"
         elif not all_cands:
-            ref_txt = "⚠️ No cached invite links yet (run 1 cycle first — Direct mode)"
+            ref_txt = "⚠️ No cached invites yet"
         else:
-            ref_txt = "✅ All accounts eligible or have pending friends (Direct mode)"
+            ref_txt = "✅ All accounts covered (Direct)"
 
         mt_host = (
             extract_proxy_host_and_subnet(st["mt_proxy"])[0]
             if (st["use_tg_proxy"] and st["mt_proxy"])
-            else "Direct (VPS IP)"
+            else "Direct"
         )
 
         if st["http_pool_count"] == 0:
-            http_txt = "⚠️ proxies.txt is empty (Direct HTTP)"
+            http_txt = "⚠️ Pool empty (Direct)"
         elif sel and not st["distinct_http_ok"]:
-            http_txt = "⚠️ No distinct-/24 proxy left from referrer! Add fresh proxy first."
+            http_txt = "⚠️ No distinct /24 proxy left!"
         elif st["candidate_http"]:
             cand_host = extract_proxy_host_and_subnet(st["candidate_http"])[0] or "Proxy"
-            http_txt = f"✅ Unique proxy ready (<code>{html.escape(cand_host)}</code>)"
+            http_txt = f"✅ <code>{html.escape(cand_host)}</code>"
         else:
-            http_txt = "⚠️ Direct HTTP"
+            http_txt = "⚠️ Direct"
 
         enabled_existing = [a for a in (config.get("accounts") or []) if isinstance(a, dict) and a.get("enabled", True)]
         unsynced_cnt = sum(
@@ -1047,52 +1061,51 @@ class TelegramHub:
             )
         )
 
+        card_rows = [
+            f"🎯 <b>Referrer:</b> {ref_txt}",
+            f"📱 <b>Platform:</b> <code>{html.escape(st['platform'])}</code>",
+            f"🛡️ <b>TG Route:</b> <code>{html.escape(str(mt_host))}</code>",
+            f"🌐 <b>HTTP Proxy:</b> {http_txt}",
+        ]
         lines = [
-            "➕ <b>ADD NEW TELEGRAM ACCOUNT</b>",
-            "<i>Log into a brand-new account directly here; if a referrer is set, its invite link is applied on first launch.</i>\n",
-            f"├ 🎯 <b>Referrer:</b> {ref_txt}",
-            f"├ 📱 <b>Client Platform:</b> <code>{html.escape(st['platform'])}</code>",
-            f"├ 🛡️ <b>TG MTProto Route:</b> <code>{html.escape(str(mt_host))}</code>",
-            f"└ 🌐 <b>HTTP Proxy Isolation:</b> {http_txt}\n",
+            "➕ <b>ADD NEW ACCOUNT</b>",
+            "<blockquote>\n" + "\n".join(card_rows) + "\n</blockquote>",
         ]
         if sel and sel.get("parsed_invite", {}).get("mode") == "main_app" and not has_main_webview_support():
             lines.append(
-                "🛑 <b>Server Telethon is too old for ?startapp= referrals!</b> "
-                "Run <code>pip install -U telethon</code> and restart before adding referred accounts.\n"
+                "\n🛑 <b>Server Telethon too old for ?startapp= referrals!</b> "
+                "Run <code>pip install -U telethon</code> first."
             )
         if unsynced_cnt > 0:
             lines.append(
-                f"⚠️ <i>{unsynced_cnt} existing account(s) haven't synced invite links yet "
-                "— tap Settings → 🔍 Check Eligibility on them first if you want them as referrers.</i>"
+                f"\n⚠️ <i>{unsynced_cnt} account(s) haven't synced invite links yet (tap Check Elig first).</i>"
             )
-        if needy:
-            lines.append(f"<i>{len(needy)} existing account(s) still need a friend for $AGE eligibility.</i>")
-        if sel:
-            lines.append("<i>Safety: self-referrals &amp; already-added accounts strip the invite param; missing start_param fails closed (never burns a fresh account).</i>")
+        elif needy:
+            lines.append(f"\n<i>{len(needy)} account(s) still need 1 friend for eligibility.</i>")
 
         keyboard: List[List[Dict[str, str]]] = [
             [
-                {"text": "📲 Add via Phone + OTP", "callback_data": "add_start_otp"},
-                {"text": "🧩 Add via StringSession", "callback_data": "add_start_session"},
+                {"text": "📲 Phone + OTP", "callback_data": "add_start_otp"},
+                {"text": "🧩 StringSession", "callback_data": "add_start_session"},
             ],
             [
-                {"text": "🔑 Add / Update via initData", "callback_data": "add_acc_init"},
+                {"text": "🔑 Paste initData", "callback_data": "add_acc_init"},
             ],
         ]
 
         if all_cands:
-            ref_row = [{"text": "🔄 Switch Referrer", "callback_data": "add_cycle_referrer"}]
+            ref_row = [{"text": "🔄 Switch Ref", "callback_data": "add_cycle_referrer"}]
             if sel:
-                ref_row.append({"text": "🚫 Direct (No Ref)", "callback_data": "add_clear_referrer"})
+                ref_row.append({"text": "🚫 No Ref", "callback_data": "add_clear_referrer"})
             else:
-                ref_row.append({"text": "🎯 Auto-Pick Referrer", "callback_data": "add_auto_referrer"})
+                ref_row.append({"text": "🎯 Auto Ref", "callback_data": "add_auto_referrer"})
             keyboard.append(ref_row)
 
         plat_lbl = "Android" if st["platform"] == "android" else "Desktop"
         tg_lbl = "Proxy" if st["use_tg_proxy"] else "Direct"
         keyboard.append([
-            {"text": f"📱 Platform: {plat_lbl}", "callback_data": "add_toggle_platform"},
-            {"text": f"🛡️ TG Route: {tg_lbl}", "callback_data": "add_toggle_tg_route"},
+            {"text": f"📱 {plat_lbl}", "callback_data": "add_toggle_platform"},
+            {"text": f"🛡️ TG: {tg_lbl}", "callback_data": "add_toggle_tg_route"},
         ])
         keyboard.append([{"text": "◀ Back to Hub", "callback_data": "view_main"}])
         return "\n".join(lines), keyboard
