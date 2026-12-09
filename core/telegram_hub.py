@@ -4,6 +4,7 @@ import html
 import inspect
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -389,6 +390,13 @@ class TelegramHub:
             return text
         return text[: max_len - 1].rstrip() + "…"
 
+    @classmethod
+    def _safe_display_name(cls, name: str, max_len: int = 22) -> str:
+        """Trims long display names, escapes HTML, and neutralizes Telegram $CASHTAG blue links."""
+        trimmed = cls._short_label(name, max_len)
+        escaped = html.escape(trimmed)
+        return re.sub(r"\$(?=[A-Za-z])", "$\u200b", escaped)
+
     @staticmethod
     def _format_vault_status(summary: Dict[str, Any], short: bool = False) -> str:
         if not summary or ("final_points" not in summary and not summary.get("last_error")):
@@ -486,25 +494,23 @@ class TelegramHub:
             if elig_snap and elig_snap.get("eligible"):
                 eligible_count += 1
 
-        header_lines = [
-            f"⚡ <b>MY AGE HUB</b> · {status_icon}",
-            "━━━━━━━━━━━━━━━━━━",
-        ]
+        header_rows = [f"<b>{status_icon}</b>"]
         if synced_points:
             tot_age = sum(synced_points)
             tot_diff = sum(synced_diffs)
             diff_str = f" (+{tot_diff:,})" if tot_diff > 0 else (f" ({tot_diff:,})" if tot_diff < 0 else "")
-            header_lines.append(f"💰 <code>{tot_age:,} AGE{diff_str}</code>")
+            header_rows.append(f"💰 <b>Total:</b> <code>{tot_age:,} AGE{diff_str}</code>")
 
         if total_accs > 0:
-            elig_badge = " ✅" if eligible_count == total_accs else ""
-            header_lines.append(
-                f"👥 {total_accs} Account{'s' if total_accs != 1 else ''} · 🎯 {eligible_count}/{total_accs} Eligible{elig_badge}\n"
-            )
+            elig_tail = " ✅" if eligible_count == total_accs else " accounts"
+            header_rows.append(f"🎯 <b>Eligible:</b> <b>{eligible_count} / {total_accs}</b>{elig_tail}")
         else:
-            header_lines.append("👥 0 Accounts\n")
+            header_rows.append("👥 <b>Accounts:</b> 0")
 
-        return header_lines
+        return [
+            "⚡ <b>MY AGE HUB</b>",
+            "<blockquote>" + "\n".join(header_rows) + "</blockquote>\n",
+        ]
 
     def _render_hub_footer(self, accounts: List[Dict[str, Any]]) -> List[str]:
         if not accounts:
@@ -538,7 +544,7 @@ class TelegramHub:
         else:
             idx, acc = self._get_selected_account(config)
             acc_name = acc.get("name", f"Account #{idx + 1}")
-            safe_name = html.escape(acc_name)
+            safe_name = self._safe_display_name(acc_name, max_len=22)
             summary = self.account_summaries.get(acc_name, {})
 
             points = summary.get("final_points")
@@ -606,27 +612,32 @@ class TelegramHub:
             wallet_str = short_wallet_address(wallet_raw)
 
             ref_meta = as_dict(acc.get("referral"))
-            elig_snap = summary.get("eligibility") or acc.get("eligibility")
+            elig_snap = normalize_eligibility_snapshot(summary.get("eligibility") or acc.get("eligibility"))
             waiting_cnt = max(int(summary.get("friends_waiting") or 0), int(ref_meta.get("friends_waiting") or 0))
             pending_list = ref_meta.get("pending_referees")
             pending_cnt = len(pending_list) if isinstance(pending_list, list) else 0
-            elig_raw = format_eligibility_summary(
-                elig_snap,
-                friends_waiting=waiting_cnt,
-                pending_referrals=pending_cnt,
-                short=False,
-            )
-            elig_compact = elig_raw.replace("⏳ Needs: ", "⏳ ").replace(" friend", " ref")
+            if elig_snap and elig_snap.get("eligible"):
+                elig_compact = f"✅ Yes ({elig_snap['days']}d · {elig_snap['friends']} ref)"
+            elif elig_snap:
+                elig_raw = format_eligibility_summary(
+                    elig_snap,
+                    friends_waiting=waiting_cnt,
+                    pending_referrals=pending_cnt,
+                    short=False,
+                )
+                elig_compact = elig_raw.replace("⏳ Needs: ", "⏳ ").replace(" friend", " ref")
+            else:
+                elig_compact = "Not checked"
 
             disabled_tag = " · <i>Disabled</i>" if not acc.get("enabled", True) else ""
-            title_idx = f"  <code>{idx + 1}/{total_accs}</code>" if total_accs > 1 else ""
-            lines.append(f"👤 <b>{safe_name}</b>{title_idx}{disabled_tag}")
+            idx_prefix = f"<code>{idx + 1}/{total_accs}</code> · " if total_accs > 1 else ""
+            lines.append(f"👤 {idx_prefix}<b>{safe_name}</b>{disabled_tag}")
 
             card_rows = [
                 f"💰 <b>Balance:</b> <code>{points_str}</code>",
                 f"🔐 <b>Session:</b> {auth_str}",
                 f"💎 <b>Wallet:</b> <code>{html.escape(wallet_str)}</code>",
-                f"🎯 <b>Eligibility:</b> {html.escape(elig_compact)}",
+                f"🎯 <b>Eligible:</b> {html.escape(elig_compact)}",
                 f"📅 <b>Streak:</b> {streak_str}",
                 f"🏦 <b>Vault:</b> {vault_str}",
                 f"🎰 <b>Spins:</b> {spins_str}",
@@ -691,7 +702,7 @@ class TelegramHub:
         overview_rows: List[str] = []
         for i, acc_i in enumerate(accounts):
             name_i = acc_i.get("name", f"Account #{i + 1}")
-            short_i = html.escape(self._short_label(name_i, 18))
+            short_i = self._safe_display_name(name_i, 18)
             marker = "▶" if i == idx else "•"
             s_i = self.account_summaries.get(name_i, {})
             if not acc_i.get("enabled", True):
