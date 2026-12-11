@@ -26,6 +26,7 @@ from core.utils import (
     format_eligibility_summary,
     get_cooldown_entry,
     init_data_age_seconds,
+    inspect_claim_timers,
     inspect_vault_state,
     is_in_cooldown,
     mark_proxy_bad,
@@ -1467,10 +1468,145 @@ class AccountWorker:
         tail = (" · " + " | ".join(summary_parts)) if summary_parts else ""
         log.info(f"[{self.name}] ✓ {current_points:,} AGE (+{diff:,}){tail}")
 
+        done_ts = time.time()
+        claim_timers = inspect_claim_timers(latest_session, now_ts=done_ts)
+        # If an action just succeeded but final_session refresh failed, avoid scheduling immediate re-claim on stale ready flags
+        if stats["vault_claimed"] > 0 and latest_session is session_resp:
+            claim_timers["vault_ready_ts"] = None
+        if stats["spins_count"] > 0 and latest_session is session_resp:
+            claim_timers["spin_ready_ts"] = None
+        if stats["daily_reward"] > 0 and latest_session is session_resp:
+            claim_timers["daily_ready_ts"] = None
+
+        stats["vault_ready_ts"] = claim_timers["vault_ready_ts"]
+        stats["spin_ready_ts"] = claim_timers["spin_ready_ts"]
+        stats["daily_ready_ts"] = claim_timers["daily_ready_ts"]
         stats["points_diff"] = diff
-        stats["last_run_ts"] = time.time()
+        stats["last_run_ts"] = done_ts
 
         return {"success": True, "stats": stats, "final_points": current_points}
+
+    async def run_quick_claim(self, reason: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Lightweight, targeted smart-wakeup cycle that checks /api/session and claims
+        only time-sensitive ready rewards (Vault, Free Spin/Mystery, Daily Streak)
+        without running heavy tasks/boss/hunt/achievements scans.
+        """
+        tag = f" ({reason})" if reason else ""
+        log.debug(f"[{self.name}] Starting smart quick-claim{tag}...")
+
+        session_resp, err = await self._load_session_with_refresh()
+        if session_resp is None:
+            return {"success": False, "error": err or "Session error", "quick_claim": True}
+        if not isinstance(session_resp, dict):
+            return {"success": False, "error": "Invalid /session response", "quick_claim": True}
+
+        user = as_dict(session_resp.get("user"))
+        initial_points = int(user.get("points") or 0)
+        daily_state = as_dict(session_resp.get("daily"))
+        spin_state = as_dict(session_resp.get("spin"))
+        mystery_state = as_dict(session_resp.get("mystery"))
+        v_state = inspect_vault_state(session_resp)
+        ref_sync = self._sync_referral_from_session(session_resp)
+
+        stats: Dict[str, Any] = {
+            "initial_points": initial_points,
+            "points_diff": 0,
+            "daily_reward": 0,
+            "daily_claimed": not daily_state.get("ready", True),
+            "streak_day": daily_state.get("day") or 1,
+            "streak": daily_state.get("streak") or 1,
+            "vault_claimed": 0,
+            "vault_status": v_state["status"],
+            "vault_fill_pct": v_state["fill_pct"],
+            "vault_remaining_seconds": v_state["remaining_seconds"],
+            "vault_duration_seconds": v_state["duration_seconds"],
+            "vault_full_ts": v_state["full_local_ts"],
+            "spins_count": 0,
+            "wallet": user.get("wallet") or as_dict(self.config.get("wallet")).get("address"),
+            "invite_url": ref_sync.get("invite_url"),
+            "friends_count": ref_sync.get("friends_count", 0),
+            "friends_waiting": ref_sync.get("friends_waiting", 0),
+            "eligibility": normalize_eligibility_snapshot(self.config.get("eligibility")),
+            "last_run_ts": None,
+        }
+
+        quick_steps = []
+        if self.auto_vault and v_state["ready"]:
+            quick_steps.append(self._run_vault)
+        if (self.auto_spin and (spin_state.get("ready") or (spin_state.get("bonus") or 0) > 0)) or (
+            self.auto_mystery and (mystery_state.get("ready") or (mystery_state.get("bonus") or 0) > 0)
+        ):
+            quick_steps.append(self._run_spin_and_mystery)
+        if self.auto_daily and daily_state.get("ready"):
+            quick_steps.append(self._run_daily)
+
+        random.shuffle(quick_steps)
+        for s_idx, step in enumerate(quick_steps):
+            await step(session_resp, stats)
+            if s_idx < len(quick_steps) - 1:
+                await asyncio.sleep(random.uniform(2.0, 4.8))
+
+        had_claim = bool(
+            stats["vault_claimed"] > 0
+            or stats["spins_count"] > 0
+            or stats["daily_reward"] > 0
+        )
+        current_points = initial_points
+        latest_session = session_resp
+        if had_claim:
+            try:
+                final_session = as_dict(await self.api.get_session())
+                if final_session:
+                    latest_session = final_session
+                    ref_sync2 = self._sync_referral_from_session(final_session)
+                    stats["invite_url"] = ref_sync2.get("invite_url") or stats.get("invite_url")
+                    stats["friends_count"] = ref_sync2.get("friends_count", stats.get("friends_count", 0))
+                    stats["friends_waiting"] = ref_sync2.get("friends_waiting", stats.get("friends_waiting", 0))
+                    final_user = as_dict(final_session.get("user"))
+                    pts = final_user.get("points")
+                    if isinstance(pts, (int, float)):
+                        current_points = int(pts)
+            except Exception:
+                current_points = initial_points
+
+            if stats["daily_reward"] > 0:
+                await self._run_eligibility_check(latest_session, stats, milestone_changed=True)
+
+        diff = current_points - initial_points
+        parts = []
+        if stats["vault_claimed"] > 0:
+            parts.append(f"vault:+{stats['vault_claimed']:,}")
+        if stats["spins_count"] > 0:
+            parts.append(f"spins:{stats['spins_count']}")
+        if stats["daily_reward"] > 0:
+            parts.append(f"daily:+{stats['daily_reward']:,}")
+        if parts:
+            log.info(f"[{self.name}] ⚡ Quick-claim{tag}: {current_points:,} AGE (+{diff:,}) · {' | '.join(parts)}")
+        else:
+            log.debug(f"[{self.name}] Quick-claim{tag}: nothing ready yet ({current_points:,} AGE).")
+
+        done_ts = time.time()
+        claim_timers = inspect_claim_timers(latest_session, now_ts=done_ts)
+        if stats["vault_claimed"] > 0 and latest_session is session_resp:
+            claim_timers["vault_ready_ts"] = None
+        if stats["spins_count"] > 0 and latest_session is session_resp:
+            claim_timers["spin_ready_ts"] = None
+        if stats["daily_reward"] > 0 and latest_session is session_resp:
+            claim_timers["daily_ready_ts"] = None
+
+        stats["vault_ready_ts"] = claim_timers["vault_ready_ts"]
+        stats["spin_ready_ts"] = claim_timers["spin_ready_ts"]
+        stats["daily_ready_ts"] = claim_timers["daily_ready_ts"]
+        stats["points_diff"] = diff
+        stats["last_run_ts"] = done_ts
+
+        return {
+            "success": True,
+            "stats": stats,
+            "final_points": current_points,
+            "quick_claim": True,
+        }
 
     async def close(self):
         await self.client.close()

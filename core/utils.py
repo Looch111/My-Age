@@ -632,6 +632,10 @@ def default_intervals() -> Dict[str, Any]:
         "init_data_refresh_seconds": 75600,
         "mtproto_min_gap_seconds": 15.0,
         "mtproto_max_gap_seconds": 32.0,
+        "smart_claim_enabled": True,
+        "smart_claim_jitter_min_seconds": 120.0,
+        "smart_claim_jitter_max_seconds": 480.0,
+        "smart_claim_min_gap_seconds": 600.0,
         "startup_prompt_timeout_seconds": 10,
         "quiet_hours_enabled": True,
         "quiet_hours_start": "00:00",
@@ -1144,6 +1148,74 @@ def inspect_vault_state(
         "duration_seconds": None,
         "full_local_ts": None,
         "est_amount": est_amount,
+    }
+
+
+def _resolve_relative_or_epoch_ts(
+    obj: Dict[str, Any],
+    server_now_ms: Optional[int],
+    ref_ts: float,
+) -> Optional[float]:
+    """
+    Extracts next readiness Unix timestamp from a My Age sub-object (spin / daily)
+    supporting relative ms fields (`resetInMs`, `leftMs`, `inMs`) and epoch ms fields
+    (`nextAt`, `readyAt`). Returns None when no positive countdown exists.
+    """
+    if not isinstance(obj, dict):
+        return None
+    for rel_key in ("resetInMs", "leftMs", "inMs", "nextInMs"):
+        rel_ms = _parse_int_field(obj.get(rel_key))
+        if rel_ms is not None and rel_ms > 0:
+            return ref_ts + (rel_ms / 1000.0)
+    for abs_key in ("nextAt", "readyAt", "resetAt"):
+        abs_ms = _parse_int_field(obj.get(abs_key))
+        if abs_ms is not None and abs_ms > 0:
+            if server_now_ms is not None:
+                rem_ms = max(0, abs_ms - server_now_ms)
+                return ref_ts + (rem_ms / 1000.0) if rem_ms > 0 else ref_ts
+            return abs_ms / 1000.0 if abs_ms > 10_000_000_000 else float(abs_ms)
+    return None
+
+
+def inspect_claim_timers(
+    session_resp: Dict[str, Any],
+    now_ts: Optional[float] = None,
+) -> Dict[str, Optional[float]]:
+    """
+    Extracts exact local readiness timestamps for time-sensitive claims from /api/session:
+      - vault_ready_ts (from vault.fullAt / serverNow)
+      - spin_ready_ts  (from spin.ready / spin.bonus / spin.resetInMs)
+      - daily_ready_ts (from daily.ready / daily.resetInMs)
+    """
+    ref_ts = time.time() if now_ts is None else float(now_ts)
+    sess = as_dict(session_resp)
+    server_now_ms = _parse_int_field(sess.get("serverNow"))
+
+    v_state = inspect_vault_state(sess, now_ts=ref_ts)
+    vault_ready_ts: Optional[float] = None
+    if v_state["ready"]:
+        vault_ready_ts = ref_ts
+    elif v_state["status"] == "filling" and isinstance(v_state.get("full_local_ts"), (int, float)):
+        vault_ready_ts = float(v_state["full_local_ts"])
+
+    spin_obj = as_dict(sess.get("spin"))
+    spin_ready_ts: Optional[float] = None
+    if spin_obj.get("ready") or ((_parse_int_field(spin_obj.get("bonus")) or 0) > 0):
+        spin_ready_ts = ref_ts
+    else:
+        spin_ready_ts = _resolve_relative_or_epoch_ts(spin_obj, server_now_ms, ref_ts)
+
+    daily_obj = as_dict(sess.get("daily"))
+    daily_ready_ts: Optional[float] = None
+    if daily_obj.get("ready"):
+        daily_ready_ts = ref_ts
+    else:
+        daily_ready_ts = _resolve_relative_or_epoch_ts(daily_obj, server_now_ms, ref_ts)
+
+    return {
+        "vault_ready_ts": vault_ready_ts,
+        "spin_ready_ts": spin_ready_ts,
+        "daily_ready_ts": daily_ready_ts,
     }
 
 

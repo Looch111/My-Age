@@ -45,6 +45,7 @@ from core.utils import (
     default_config,
     extract_proxy_host_and_subnet,
     extract_tg_user_id,
+    format_duration_short,
     format_eligibility_summary,
     get_cooldown_entry,
     get_referrer_candidates,
@@ -362,7 +363,13 @@ async def run_single_round(
         async with progress_lock:
             completed_count += 1
             done_now = completed_count
-            results.append({"account": acc_name, "result": res})
+            results.append(
+                {
+                    "account": acc_name,
+                    "key": account_key_for_config(acc),
+                    "result": res,
+                }
+            )
             if on_account_complete is not None:
                 try:
                     await on_account_complete(acc_name, res, done_now, total_enabled)
@@ -373,9 +380,174 @@ async def run_single_round(
     return results
 
 
+def compute_next_smart_wakeup(
+    acc: Dict[str, Any],
+    stats: Optional[Dict[str, Any]],
+    intervals: Optional[Dict[str, Any]] = None,
+    last_quick_ts: Optional[float] = None,
+    now_ts: Optional[float] = None,
+    jitter_fn: Optional[Callable[[float, float], float]] = None,
+) -> Optional[Tuple[float, str]]:
+    """
+    Computes the next humanized smart-claim wakeup `(wake_ts, label)` for a single account
+    from its `vault_ready_ts`, `spin_ready_ts`, and `daily_ready_ts` timers.
+
+    Anti-bot invariants:
+      - Adds random human grace jitter (`smart_claim_jitter_min_seconds..max`, default 2-8m)
+        after the timer reaches zero so claims never snipe at 00:00:00.
+      - Enforces a per-account anti-spam floor (`smart_claim_min_gap_seconds`, default 10m)
+        after `last_quick_ts` so an unready or stuck timer can never cause rapid retries.
+    """
+    if not isinstance(acc, dict) or not acc.get("enabled", True):
+        return None
+    iv = intervals or {}
+    if not iv.get("smart_claim_enabled", True):
+        return None
+    if not isinstance(stats, dict):
+        return None
+
+    settings = as_dict(acc.get("settings"))
+    candidates: List[Tuple[float, int, str]] = []
+    checks = (
+        ("auto_vault", "vault_ready_ts", 0, "Vault"),
+        ("auto_spin", "spin_ready_ts", 1, "Spin"),
+        ("auto_daily", "daily_ready_ts", 2, "Daily"),
+    )
+    for toggle_key, ts_key, prio, label in checks:
+        if not settings.get(toggle_key, True):
+            continue
+        raw_ts = stats.get(ts_key)
+        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0:
+            candidates.append((float(raw_ts), prio, label))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    due_ts, _, label = candidates[0]
+
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    try:
+        j_min = max(0.0, float(iv.get("smart_claim_jitter_min_seconds", 120.0)))
+    except (TypeError, ValueError):
+        j_min = 120.0
+    try:
+        j_max = max(j_min, float(iv.get("smart_claim_jitter_max_seconds", 480.0)))
+    except (TypeError, ValueError):
+        j_max = max(j_min, 480.0)
+    try:
+        min_gap = max(60.0, float(iv.get("smart_claim_min_gap_seconds", 600.0)))
+    except (TypeError, ValueError):
+        min_gap = 600.0
+
+    rng = jitter_fn or random.uniform
+    jitter = max(0.0, float(rng(j_min, j_max)))
+    wake_ts = max(due_ts, ref_now) + jitter
+
+    if isinstance(last_quick_ts, (int, float)) and not isinstance(last_quick_ts, bool) and last_quick_ts > 0:
+        wake_ts = max(wake_ts, float(last_quick_ts) + min_gap)
+
+    return (wake_ts, label)
+
+
+async def run_smart_quick_claims(
+    due_entries: List[Tuple[Dict[str, Any], str]],
+    notifier: Optional[TelegramNotifier] = None,
+    full_config: Optional[Dict[str, Any]] = None,
+    on_account_complete: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Runs lightweight `AccountWorker.run_quick_claim()` ONLY for accounts whose
+    Vault, Free Spin, or Daily Streak just became ready.
+    """
+    if not due_entries:
+        return []
+
+    items = list(due_entries)
+    if len(items) > 1:
+        random.shuffle(items)
+
+    intervals = (full_config or {}).get("intervals") or {}
+    max_conc = max(1, int(intervals.get("max_concurrent_accounts", 10)))
+    gap_min = max(0.0, float(intervals.get("shared_proxy_gap_min_seconds", 1.5)))
+    gap_max = max(gap_min, float(intervals.get("shared_proxy_gap_max_seconds", 3.5)))
+    proxy_pacer = ProxyPacer(min_gap_seconds=gap_min, max_gap_seconds=gap_max)
+
+    staggers: List[float] = []
+    acc_delay = 0.0
+    for idx in range(len(items)):
+        if idx == 0:
+            staggers.append(0.0)
+        else:
+            acc_delay = min(90.0, acc_delay + random.uniform(8.0, 20.0))
+            staggers.append(acc_delay)
+
+    semaphore = asyncio.Semaphore(max_conc)
+    progress_lock = asyncio.Lock()
+    results: List[Dict[str, Any]] = []
+
+    async def _run_one(acc: Dict[str, Any], reason: str, stagger: float) -> None:
+        acc_name = acc.get("name", "Account")
+        if stagger > 0:
+            log.debug(f"[{acc_name}] Smart quick-claim ({reason}) staggered in {stagger:.1f}s...")
+            await asyncio.sleep(stagger)
+
+        res: Dict[str, Any]
+        async with semaphore:
+            worker = AccountWorker(
+                acc,
+                notifier=notifier,
+                full_config=full_config,
+                config_file=CONFIG_FILE,
+                proxy_pacer=proxy_pacer,
+                proxy_pool_file=PROXY_POOL_FILE,
+            )
+            try:
+                res = await worker.run_quick_claim(reason=reason)
+            except Exception as e:
+                log.error(f"Error during smart quick-claim ({reason}) for {acc_name}: {e}")
+                log.debug(f"Quick-claim traceback for {acc_name}:", exc_info=True)
+                res = {"success": False, "error": str(e), "quick_claim": True}
+            finally:
+                await worker.close()
+
+        async with progress_lock:
+            results.append(
+                {
+                    "account": acc_name,
+                    "key": account_key_for_config(acc),
+                    "reason": reason,
+                    "result": res,
+                }
+            )
+            if on_account_complete is not None:
+                try:
+                    await on_account_complete(acc_name, res)
+                except Exception as cb_err:
+                    log.debug(f"Hub quick-claim update callback note: {cb_err}")
+
+    await asyncio.gather(*(_run_one(acc, reason, staggers[i]) for i, (acc, reason) in enumerate(items)))
+    return results
+
+
+def _read_config_snapshot(fallback: Dict[str, Any]) -> Dict[str, Any]:
+    """Reads config.json without mutating it, falling back cleanly on transient errors."""
+    if not os.path.exists(CONFIG_FILE):
+        return fallback
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return fallback
+
+
 async def run_daemon(config: Dict[str, Any]):
     """
-    Continuous background loop with integrated Telegram Living Bubble Hub.
+    Continuous background loop with integrated Telegram Living Bubble Hub
+    and event-driven smart claim wakeups (Vault / Free Spin / Daily Streak).
     """
     routine_interval = resolve_routine_interval(config)
     bot_token, chat_id = resolve_bot_creds(config)
@@ -398,6 +570,32 @@ async def run_daemon(config: Dict[str, Any]):
     else:
         log.info(f"🚀 Headless daemon active (no Telegram Hub configured) · interval ~{routine_interval / 3600:.1f}h")
     _warn_missing_telethon_proxy_backend(config)
+
+    smart_schedule: Dict[str, Dict[str, Any]] = {}
+    last_activity_ts: Dict[str, float] = {}
+    seen_summary_ts: Dict[str, float] = {}
+
+    def _pick_next_wakeup(
+        sleep_end_ts: float,
+        active_keys: set[str],
+        intervals_cfg: Dict[str, Any],
+    ) -> Tuple[float, Optional[str]]:
+        if not intervals_cfg.get("smart_claim_enabled", True):
+            return (sleep_end_ts, None)
+        earliest_ts: Optional[float] = None
+        earliest_label: Optional[str] = None
+        for key, entry in smart_schedule.items():
+            if key not in active_keys:
+                continue
+            w_ts = float(entry.get("wake_ts") or 0.0)
+            if w_ts <= 0 or w_ts >= sleep_end_ts - 60.0:
+                continue
+            if earliest_ts is None or w_ts < earliest_ts:
+                earliest_ts = w_ts
+                earliest_label = str(entry.get("label") or "Claim")
+        if earliest_ts is not None:
+            return (earliest_ts, earliest_label)
+        return (sleep_end_ts, None)
 
     empty_logged = False
     try:
@@ -425,6 +623,7 @@ async def run_daemon(config: Dict[str, Any]):
                 if hub:
                     hub.is_in_quiet_hours = True
                     hub.next_run_timestamp = time.time() + quiet_secs
+                    hub.next_run_label = None
                     await hub.update_dashboard()
                 log.info(f"😴 Quiet hours active. Sleeping for {quiet_secs / 3600:.2f} hours before resuming...")
                 quiet_end = time.time() + quiet_secs
@@ -441,6 +640,7 @@ async def run_daemon(config: Dict[str, Any]):
             if hub:
                 hub.is_in_quiet_hours = False
                 hub.is_running_cycle = True
+                hub.next_run_label = None
                 hub.set_cycle_progress(0, enabled_count)
                 await hub.update_dashboard()
 
@@ -451,8 +651,9 @@ async def run_daemon(config: Dict[str, Any]):
                     await hub.update_dashboard()
 
             notifier = TelegramNotifier(bot_token, chat_id) if (bot_token and chat_id) else None
+            round_results: List[Dict[str, Any]] = []
             try:
-                await run_single_round(
+                round_results = await run_single_round(
                     accounts,
                     notifier=notifier,
                     full_config=current_cfg,
@@ -463,24 +664,253 @@ async def run_daemon(config: Dict[str, Any]):
                     hub.is_running_cycle = False
                     hub.clear_cycle_progress()
 
-            # Sleep until next scheduled run (+/- 25% natural drift around routine_interval)
+            # Refresh per-account smart claim timers from round results
+            intervals_cfg = as_dict(current_cfg.get("intervals"))
+            enabled_by_key = {
+                account_key_for_config(a): a
+                for a in accounts
+                if a.get("enabled", True)
+            }
+            now_after_round = time.time()
+            for item in round_results:
+                key = item.get("key")
+                acc_obj = enabled_by_key.get(key) if key else None
+                res_obj = as_dict(item.get("result"))
+                if not key or not acc_obj:
+                    continue
+                st_obj = as_dict(res_obj.get("stats"))
+                run_ts = float(st_obj.get("last_run_ts") or now_after_round)
+                last_activity_ts[key] = run_ts
+                seen_summary_ts[key] = run_ts
+                if res_obj.get("success"):
+                    nxt = compute_next_smart_wakeup(
+                        acc_obj,
+                        st_obj,
+                        intervals=intervals_cfg,
+                        last_quick_ts=run_ts,
+                        now_ts=now_after_round,
+                    )
+                    if nxt:
+                        smart_schedule[key] = {
+                            "wake_ts": nxt[0],
+                            "label": nxt[1],
+                            "name": acc_obj.get("name", "Account"),
+                        }
+                    else:
+                        smart_schedule.pop(key, None)
+                else:
+                    smart_schedule.pop(key, None)
+
+            for stale_key in list(smart_schedule.keys()):
+                if stale_key not in enabled_by_key:
+                    smart_schedule.pop(stale_key, None)
+
+            # Sleep until next scheduled full run (+/- 25% natural drift around routine_interval)
             drift_span = max(300.0, routine_interval * 0.25)
             jitter = random.uniform(-drift_span, drift_span)
             sleep_time = max(900.0, routine_interval + jitter)
+            sleep_end = time.time() + sleep_time
 
+            next_ts, next_label = _pick_next_wakeup(sleep_end, set(enabled_by_key.keys()), intervals_cfg)
             if hub:
-                hub.next_run_timestamp = time.time() + sleep_time
+                hub.next_run_timestamp = next_ts
+                hub.next_run_label = next_label
                 await hub.update_dashboard()
 
             hours = sleep_time / 3600
-            log.info(f"💤 Round complete · next run in {hours:.2f}h")
+            if next_label:
+                smart_in = format_duration_short(max(0.0, next_ts - time.time()))
+                log.info(
+                    f"💤 Round complete · next full run in {hours:.2f}h · "
+                    f"⚡ smart claim ({next_label}) in ~{smart_in}"
+                )
+            else:
+                log.info(f"💤 Round complete · next run in {hours:.2f}h")
 
-            # Sleep in 5-second intervals to respond quickly if paused or stopped
-            sleep_end = time.time() + sleep_time
+            # Sleep in 5-second intervals, executing targeted smart quick-claims as timers mature
+            last_cfg_mtime = os.path.getmtime(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else 0.0
+            last_shown_target = (round(next_ts), next_label)
+
             while time.time() < sleep_end and not stop_event.is_set():
                 if hub and hub.daemon_paused:
                     break
-                await asyncio.sleep(min(5, max(1, sleep_end - time.time())))
+
+                # Reload config snapshot if user modified accounts/toggles via Hub during sleep
+                try:
+                    cur_mtime = os.path.getmtime(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else 0.0
+                except OSError:
+                    cur_mtime = last_cfg_mtime
+                if cur_mtime != last_cfg_mtime:
+                    last_cfg_mtime = cur_mtime
+                    current_cfg = _read_config_snapshot(current_cfg)
+                    intervals_cfg = as_dict(current_cfg.get("intervals"))
+                    accounts = current_cfg.get("accounts", [])
+                    enabled_by_key = {
+                        account_key_for_config(a): a
+                        for a in accounts
+                        if a.get("enabled", True)
+                    }
+                    label_to_toggle = {"Vault": "auto_vault", "Spin": "auto_spin", "Daily": "auto_daily"}
+                    for stale_key in list(smart_schedule.keys()):
+                        if stale_key not in enabled_by_key:
+                            smart_schedule.pop(stale_key, None)
+                            continue
+                        t_key = label_to_toggle.get(str(smart_schedule[stale_key].get("label") or ""))
+                        acc_obj = enabled_by_key[stale_key]
+                        if t_key and not as_dict(acc_obj.get("settings")).get(t_key, True):
+                            summ = hub.account_summaries.get(acc_obj.get("name", "")) if hub else None
+                            nxt = compute_next_smart_wakeup(
+                                acc_obj,
+                                summ,
+                                intervals=intervals_cfg,
+                                last_quick_ts=last_activity_ts.get(stale_key),
+                                now_ts=time.time(),
+                            )
+                            if nxt:
+                                smart_schedule[stale_key] = {
+                                    "wake_ts": nxt[0],
+                                    "label": nxt[1],
+                                    "name": acc_obj.get("name", "Account"),
+                                }
+                            else:
+                                smart_schedule.pop(stale_key, None)
+
+                # If Quiet Hours start mid-sleep, break out so outer loop handles Quiet Hours cleanly
+                if quiet_hours_remaining_seconds(intervals_cfg) > 0:
+                    break
+
+                # Wait out manual Hub 'Run Now' cycles before touching any account
+                if hub and hub.is_running_cycle:
+                    await asyncio.sleep(3)
+                    continue
+
+                # Sync timers refreshed by manual Hub 'Run Now' or newly linked accounts
+                if hub:
+                    now_sync = time.time()
+                    for key, acc_obj in enabled_by_key.items():
+                        acc_name = acc_obj.get("name", "Account")
+                        summ = hub.account_summaries.get(acc_name)
+                        if not isinstance(summ, dict):
+                            continue
+                        s_ts = float(summ.get("last_run_ts") or 0.0)
+                        if s_ts > seen_summary_ts.get(key, 0.0):
+                            seen_summary_ts[key] = s_ts
+                            last_activity_ts[key] = max(last_activity_ts.get(key, 0.0), s_ts)
+                            if summ.get("last_error"):
+                                smart_schedule.pop(key, None)
+                            else:
+                                nxt = compute_next_smart_wakeup(
+                                    acc_obj,
+                                    summ,
+                                    intervals=intervals_cfg,
+                                    last_quick_ts=last_activity_ts[key],
+                                    now_ts=now_sync,
+                                )
+                                if nxt:
+                                    smart_schedule[key] = {
+                                        "wake_ts": nxt[0],
+                                        "label": nxt[1],
+                                        "name": acc_name,
+                                    }
+                                else:
+                                    smart_schedule.pop(key, None)
+
+                # Fire smart quick-claims for any account(s) whose timer has matured
+                now_tick = time.time()
+                if intervals_cfg.get("smart_claim_enabled", True):
+                    due_keys = [
+                        key
+                        for key, entry in smart_schedule.items()
+                        if key in enabled_by_key
+                        and float(entry.get("wake_ts") or 0.0) <= now_tick
+                        and float(entry.get("wake_ts") or 0.0) < sleep_end - 60.0
+                    ]
+                    if due_keys:
+                        # Coalesce any sibling accounts due within the next 60s into one staggered burst
+                        burst_keys = [
+                            key
+                            for key, entry in smart_schedule.items()
+                            if key in enabled_by_key
+                            and float(entry.get("wake_ts") or 0.0) <= now_tick + 60.0
+                            and float(entry.get("wake_ts") or 0.0) < sleep_end - 60.0
+                        ]
+                        due_entries = [
+                            (enabled_by_key[k], str(smart_schedule[k].get("label") or "Claim"))
+                            for k in burst_keys
+                        ]
+                        if due_entries:
+                            if hub:
+                                hub.is_running_cycle = True
+                                hub.set_cycle_progress(0, len(due_entries))
+                                await hub.update_dashboard()
+
+                            quick_done = 0
+
+                            async def _on_quick_done(acc_name: str, res: Dict[str, Any]) -> None:
+                                nonlocal quick_done
+                                quick_done += 1
+                                if hub:
+                                    hub.record_account_result(acc_name, res)
+                                    hub.set_cycle_progress(quick_done, len(due_entries))
+                                    await hub.update_dashboard()
+
+                            quick_results: List[Dict[str, Any]] = []
+                            try:
+                                quick_results = await run_smart_quick_claims(
+                                    due_entries,
+                                    notifier=notifier,
+                                    full_config=current_cfg,
+                                    on_account_complete=_on_quick_done if hub else None,
+                                )
+                            finally:
+                                if hub:
+                                    hub.is_running_cycle = False
+                                    hub.clear_cycle_progress()
+
+                            after_quick_ts = time.time()
+                            for item in quick_results:
+                                key = item.get("key")
+                                acc_obj = enabled_by_key.get(key) if key else None
+                                res_obj = as_dict(item.get("result"))
+                                if not key or not acc_obj:
+                                    continue
+                                st_obj = as_dict(res_obj.get("stats"))
+                                run_ts = float(st_obj.get("last_run_ts") or after_quick_ts)
+                                last_activity_ts[key] = run_ts
+                                seen_summary_ts[key] = run_ts
+                                if res_obj.get("success"):
+                                    nxt = compute_next_smart_wakeup(
+                                        acc_obj,
+                                        st_obj,
+                                        intervals=intervals_cfg,
+                                        last_quick_ts=run_ts,
+                                        now_ts=after_quick_ts,
+                                    )
+                                    if nxt:
+                                        smart_schedule[key] = {
+                                            "wake_ts": nxt[0],
+                                            "label": nxt[1],
+                                            "name": acc_obj.get("name", "Account"),
+                                        }
+                                    else:
+                                        smart_schedule.pop(key, None)
+                                else:
+                                    # Back off failing account until next full routine round
+                                    smart_schedule.pop(key, None)
+
+                            # Force dashboard refresh so header immediately returns to Active with updated next timer
+                            last_shown_target = (-1, None)
+
+                next_ts, next_label = _pick_next_wakeup(sleep_end, set(enabled_by_key.keys()), intervals_cfg)
+                cur_target = (round(next_ts), next_label)
+                if hub and cur_target != last_shown_target:
+                    hub.next_run_timestamp = next_ts
+                    hub.next_run_label = next_label
+                    last_shown_target = cur_target
+                    await hub.update_dashboard()
+
+                wait_target = min(sleep_end, next_ts)
+                await asyncio.sleep(min(5, max(1, wait_target - time.time())))
 
     except asyncio.CancelledError:
         log.info("Daemon received cancellation. Shutting down gracefully...")

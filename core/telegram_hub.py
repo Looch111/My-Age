@@ -48,6 +48,7 @@ from core.utils import (
     get_referrer_candidates,
     has_distinct_proxy_available,
     init_data_age_seconds,
+    inspect_claim_timers,
     inspect_vault_state,
     is_in_cooldown,
     load_mtproto_proxy_pool,
@@ -77,6 +78,9 @@ _SUMMARY_PERSIST_KEYS = (
     "vault_fill_pct",
     "vault_full_ts",
     "vault_duration_secs",
+    "vault_ready_ts",
+    "spin_ready_ts",
+    "daily_ready_ts",
     "spins",
     "hunt_found",
     "hunt_total",
@@ -131,6 +135,7 @@ class TelegramHub:
         self.daemon_paused: bool = False
         self.is_in_quiet_hours: bool = False
         self.next_run_timestamp: Optional[float] = None
+        self.next_run_label: Optional[str] = None
         self.account_summaries: Dict[str, Dict[str, Any]] = {}
 
         self._load_state()
@@ -206,42 +211,98 @@ class TelegramHub:
         res_d = as_dict(res)
         if res_d.get("success"):
             st = as_dict(res_d.get("stats"))
+            is_quick = bool(res_d.get("quick_claim"))
+            prev = dict(self.account_summaries.get(account_name) or {})
             v_claimed_amt = int(st.get("vault_claimed") or 0)
             v_status = st.get("vault_status")
             if not v_status:
-                v_status = "claimed" if v_claimed_amt > 0 else "unknown"
-            chests = st.get("chests")
-            chests_open_cnt = st.get("chests_open_count")
-            chests_tot = st.get("chests_total")
-            if isinstance(chests, dict):
-                present_c = [k for k in ("age", "secret", "gold") if isinstance(chests.get(k), dict)]
-                chests_open_cnt = sum(1 for k in present_c if chests[k].get("open"))
-                chests_tot = len(present_c)
-            self.account_summaries[account_name] = {
-                "final_points": res_d.get("final_points"),
-                "points_diff": int(st.get("points_diff") or 0),
-                "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
-                "streak_day": st.get("streak_day") or 1,
-                "vault_claimed": v_claimed_amt > 0,
-                "vault_claimed_amt": v_claimed_amt,
-                "vault_status": v_status,
-                "vault_fill_pct": st.get("vault_fill_pct"),
-                "vault_full_ts": st.get("vault_full_ts"),
-                "vault_duration_secs": st.get("vault_duration_seconds"),
-                "spins": st.get("spins_count") or 0,
-                "hunt_found": st.get("hunt_found") or 0,
-                "hunt_total": st.get("hunt_total") if st.get("hunt_total") is not None else 10,
-                "chests_open_count": int(chests_open_cnt or 0),
-                "chests_total": int(chests_tot or 0),
-                "boss_status": st.get("boss_status") or "Standby",
-                "wallet": st.get("wallet"),
-                "eligibility": normalize_eligibility_snapshot(st.get("eligibility")),
-                "invite_url": st.get("invite_url"),
-                "friends_count": int(st.get("friends_count") or 0),
-                "friends_waiting": int(st.get("friends_waiting") or 0),
-                "last_error": None,
-                "last_run_ts": st.get("last_run_ts") or time.time(),
-            }
+                v_status = "claimed" if v_claimed_amt > 0 else (prev.get("vault_status") if is_quick else "unknown")
+
+            if is_quick:
+                new_diff = int(st.get("points_diff") or 0)
+                spins_now = int(st.get("spins_count") or 0)
+                elig_now = normalize_eligibility_snapshot(st.get("eligibility"))
+                merged = dict(prev)
+                merged.update(
+                    {
+                        "final_points": res_d.get("final_points"),
+                        "points_diff": new_diff if new_diff != 0 else int(prev.get("points_diff") or 0),
+                        "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
+                        "streak_day": st.get("streak_day") or prev.get("streak_day") or 1,
+                        "vault_claimed": v_claimed_amt > 0,
+                        "vault_claimed_amt": v_claimed_amt,
+                        "vault_status": v_status or "unknown",
+                        "vault_fill_pct": st.get("vault_fill_pct"),
+                        "vault_full_ts": st.get("vault_full_ts"),
+                        "vault_duration_secs": (
+                            st.get("vault_duration_seconds")
+                            if st.get("vault_duration_seconds") is not None
+                            else prev.get("vault_duration_secs")
+                        ),
+                        "vault_ready_ts": st.get("vault_ready_ts"),
+                        "spin_ready_ts": st.get("spin_ready_ts"),
+                        "daily_ready_ts": st.get("daily_ready_ts"),
+                        "spins": spins_now if spins_now > 0 else int(prev.get("spins") or 0),
+                        "hunt_found": prev.get("hunt_found", 0),
+                        "hunt_total": prev.get("hunt_total", 10),
+                        "chests_open_count": int(prev.get("chests_open_count") or 0),
+                        "chests_total": int(prev.get("chests_total") or 0),
+                        "boss_status": prev.get("boss_status") or "Standby",
+                        "wallet": st.get("wallet") or prev.get("wallet"),
+                        "eligibility": elig_now if elig_now is not None else prev.get("eligibility"),
+                        "invite_url": st.get("invite_url") or prev.get("invite_url"),
+                        "friends_count": int(
+                            st.get("friends_count")
+                            if st.get("friends_count") is not None
+                            else (prev.get("friends_count") or 0)
+                        ),
+                        "friends_waiting": int(
+                            st.get("friends_waiting")
+                            if st.get("friends_waiting") is not None
+                            else (prev.get("friends_waiting") or 0)
+                        ),
+                        "last_error": None,
+                        "last_run_ts": st.get("last_run_ts") or time.time(),
+                    }
+                )
+                self.account_summaries[account_name] = merged
+            else:
+                chests = st.get("chests")
+                chests_open_cnt = st.get("chests_open_count")
+                chests_tot = st.get("chests_total")
+                if isinstance(chests, dict):
+                    present_c = [k for k in ("age", "secret", "gold") if isinstance(chests.get(k), dict)]
+                    chests_open_cnt = sum(1 for k in present_c if chests[k].get("open"))
+                    chests_tot = len(present_c)
+                elig_now = normalize_eligibility_snapshot(st.get("eligibility"))
+                self.account_summaries[account_name] = {
+                    "final_points": res_d.get("final_points"),
+                    "points_diff": int(st.get("points_diff") or 0),
+                    "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
+                    "streak_day": st.get("streak_day") or 1,
+                    "vault_claimed": v_claimed_amt > 0,
+                    "vault_claimed_amt": v_claimed_amt,
+                    "vault_status": v_status,
+                    "vault_fill_pct": st.get("vault_fill_pct"),
+                    "vault_full_ts": st.get("vault_full_ts"),
+                    "vault_duration_secs": st.get("vault_duration_seconds"),
+                    "vault_ready_ts": st.get("vault_ready_ts"),
+                    "spin_ready_ts": st.get("spin_ready_ts"),
+                    "daily_ready_ts": st.get("daily_ready_ts"),
+                    "spins": st.get("spins_count") or 0,
+                    "hunt_found": st.get("hunt_found") or 0,
+                    "hunt_total": st.get("hunt_total") if st.get("hunt_total") is not None else 10,
+                    "chests_open_count": int(chests_open_cnt or 0),
+                    "chests_total": int(chests_tot or 0),
+                    "boss_status": st.get("boss_status") or "Standby",
+                    "wallet": st.get("wallet"),
+                    "eligibility": elig_now if elig_now is not None else prev.get("eligibility"),
+                    "invite_url": st.get("invite_url"),
+                    "friends_count": int(st.get("friends_count") or 0),
+                    "friends_waiting": int(st.get("friends_waiting") or 0),
+                    "last_error": None,
+                    "last_run_ts": st.get("last_run_ts") or time.time(),
+                }
         else:
             prev = dict(self.account_summaries.get(account_name) or {})
             err = str(res_d.get("error") or "Cycle failed").strip()
@@ -263,7 +324,9 @@ class TelegramHub:
         boss = as_dict(sess.get("boss"))
         friends_obj = as_dict(sess.get("friends"))
         parsed_inv = parse_myage_invite_link(sess.get("invite"))
-        v_state = inspect_vault_state(sess)
+        now_ts = time.time()
+        v_state = inspect_vault_state(sess, now_ts=now_ts)
+        claim_timers = inspect_claim_timers(sess, now_ts=now_ts)
         self.record_account_result(
             account_name,
             {
@@ -278,6 +341,9 @@ class TelegramHub:
                     "vault_fill_pct": v_state["fill_pct"],
                     "vault_duration_seconds": v_state["duration_seconds"],
                     "vault_full_ts": v_state["full_local_ts"],
+                    "vault_ready_ts": claim_timers["vault_ready_ts"],
+                    "spin_ready_ts": claim_timers["spin_ready_ts"],
+                    "daily_ready_ts": claim_timers["daily_ready_ts"],
                     "spins_count": 0,
                     "hunt_found": int(hunt.get("found") or 0),
                     "hunt_total": int(hunt.get("total") or 10) if isinstance(hunt_raw, dict) else 0,
@@ -287,7 +353,7 @@ class TelegramHub:
                     "invite_url": parsed_inv["url"] if parsed_inv else None,
                     "friends_count": int(friends_obj.get("count") or 0),
                     "friends_waiting": int(friends_obj.get("waiting") or 0),
-                    "last_run_ts": time.time(),
+                    "last_run_ts": now_ts,
                 },
             },
         )
@@ -420,7 +486,7 @@ class TelegramHub:
                 if isinstance(dur, (int, float)) and dur > 0:
                     elapsed = max(0.0, dur - rem)
                     pct = min(99, max(0, int((elapsed * 100) // dur)))
-                rem_txt = format_duration_short(rem)
+                rem_txt = html.escape(format_duration_short(rem))
                 pct_txt = f"{int(pct)}%" if pct is not None else "Filling"
                 return f"🏦 {pct_txt} ({rem_txt})" if short else f"Filling {pct_txt} (~{rem_txt})"
             return "🏦 Filling" if short else "Filling..."
@@ -519,13 +585,22 @@ class TelegramHub:
             diff = max(0, int(self.next_run_timestamp - time.time()))
             hours, remainder = divmod(diff, 3600)
             minutes, _ = divmod(remainder, 60)
-            countdown_str = f"{hours:02d}h {minutes:02d}m"
+            if self.next_run_label and not self.is_in_quiet_hours:
+                if hours > 0:
+                    dur = f"{hours}h {minutes:02d}m"
+                elif diff < 60:
+                    dur = "<1m"
+                else:
+                    dur = f"{minutes}m"
+                countdown_str = f"{dur} ({self.next_run_label})"
+            else:
+                countdown_str = f"{hours:02d}h {minutes:02d}m"
         else:
             countdown_str = "Paused" if self.daemon_paused else "Standby"
 
         now_str = datetime.now(timezone.utc).strftime("%H:%M UTC")
         return [
-            f"⏱ Next: <code>{countdown_str}</code> · 🕒 <code>{now_str}</code>",
+            f"⏱ Next: <code>{html.escape(countdown_str)}</code> · 🕒 <code>{now_str}</code>",
         ]
 
     def render_main_view(self, config: Dict[str, Any]) -> tuple[str, List[List[Dict[str, str]]]]:
