@@ -27,6 +27,7 @@ from core.utils import (
     get_cooldown_entry,
     init_data_age_seconds,
     inspect_claim_timers,
+    inspect_daily_state,
     inspect_vault_state,
     is_in_cooldown,
     mark_proxy_bad,
@@ -459,9 +460,17 @@ class AccountWorker:
                 daily_res = as_dict(await self.api.claim_daily())
                 stats["daily_reward"] = daily_res.get("reward") or 0
                 stats["daily_claimed"] = True
-                stats["streak_day"] = daily_res.get("day") or stats["streak_day"]
-                stats["streak"] = daily_res.get("streak") or stats["streak"]
-                log.info(f"[{self.name}] ✅ Daily claimed! Day {stats['streak_day']}/7 (Streak: {stats['streak']} days) -> +{stats['daily_reward']:,} AGE")
+                res_day = daily_res.get("day")
+                if isinstance(res_day, int) and not isinstance(res_day, bool) and res_day > 0:
+                    stats["streak_day"] = res_day
+                res_streak = daily_res.get("streak")
+                if isinstance(res_streak, int) and not isinstance(res_streak, bool) and res_streak >= 0:
+                    stats["streak"] = res_streak
+                streak_lbl = f"{stats['streak']} days" if stats.get("streak") is not None else "n/a"
+                log.info(
+                    f"[{self.name}] ✅ Daily claimed! Day {stats['streak_day']}/7 "
+                    f"(Streak: {streak_lbl}) -> +{stats['daily_reward']:,} AGE"
+                )
             except MyAgeAPIError as e:
                 log.warning(f"[{self.name}] Daily check-in failed: {e}")
         else:
@@ -1277,7 +1286,7 @@ class AccountWorker:
 
         log.debug(f"[{self.name}] Logged in as: {user_name} (ID: {user_id}) | Balance: {initial_points:,} AGE | {gram_balance} GRAM")
 
-        daily_state = as_dict(session_resp.get("daily"))
+        d_state = inspect_daily_state(session_resp)
         hunt_raw = session_resp.get("hunt")
         hunt_state = as_dict(hunt_raw)
         v_state = inspect_vault_state(session_resp)
@@ -1286,9 +1295,9 @@ class AccountWorker:
             "initial_points": initial_points,
             "points_diff": 0,
             "daily_reward": 0,
-            "daily_claimed": not daily_state.get("ready", True),
-            "streak_day": daily_state.get("day") or 1,
-            "streak": daily_state.get("streak") or 1,
+            "daily_claimed": d_state["claimed"],
+            "streak_day": d_state["day"],
+            "streak": d_state["streak"],
             "vault_claimed": 0,
             "vault_status": v_state["status"],
             "vault_fill_pct": v_state["fill_pct"],
@@ -1430,8 +1439,20 @@ class AccountWorker:
                     stats["invite_url"] = ref_sync2.get("invite_url") or stats.get("invite_url")
                     stats["friends_count"] = ref_sync2.get("friends_count", stats.get("friends_count", 0))
                     stats["friends_waiting"] = ref_sync2.get("friends_waiting", stats.get("friends_waiting", 0))
+                    if isinstance(final_session.get("daily"), dict):
+                        d_final = inspect_daily_state(final_session)
+                        stats["daily_claimed"] = d_final["claimed"] or stats["daily_claimed"]
+                        stats["streak_day"] = d_final["day"]
+                        if d_final["streak"] is not None:
+                            stats["streak"] = d_final["streak"]
                     if ref_sync2.get("friends_changed"):
                         ref_sync["friends_changed"] = True
+                    if isinstance(final_session.get("daily"), dict):
+                        d_final = inspect_daily_state(final_session)
+                        stats["daily_claimed"] = d_final["claimed"] or stats["daily_claimed"]
+                        stats["streak_day"] = d_final["day"]
+                        if d_final["streak"] is not None:
+                            stats["streak"] = d_final["streak"]
                 final_user = as_dict(final_session.get("user"))
                 pts = final_user.get("points")
                 if isinstance(pts, (int, float)):
@@ -1504,6 +1525,7 @@ class AccountWorker:
         user = as_dict(session_resp.get("user"))
         initial_points = int(user.get("points") or 0)
         daily_state = as_dict(session_resp.get("daily"))
+        d_state = inspect_daily_state(session_resp)
         spin_state = as_dict(session_resp.get("spin"))
         mystery_state = as_dict(session_resp.get("mystery"))
         v_state = inspect_vault_state(session_resp)
@@ -1513,9 +1535,9 @@ class AccountWorker:
             "initial_points": initial_points,
             "points_diff": 0,
             "daily_reward": 0,
-            "daily_claimed": not daily_state.get("ready", True),
-            "streak_day": daily_state.get("day") or 1,
-            "streak": daily_state.get("streak") or 1,
+            "daily_claimed": d_state["claimed"],
+            "streak_day": d_state["day"],
+            "streak": d_state["streak"],
             "vault_claimed": 0,
             "vault_status": v_state["status"],
             "vault_fill_pct": v_state["fill_pct"],
@@ -1563,6 +1585,12 @@ class AccountWorker:
                     stats["invite_url"] = ref_sync2.get("invite_url") or stats.get("invite_url")
                     stats["friends_count"] = ref_sync2.get("friends_count", stats.get("friends_count", 0))
                     stats["friends_waiting"] = ref_sync2.get("friends_waiting", stats.get("friends_waiting", 0))
+                    if isinstance(final_session.get("daily"), dict):
+                        d_final = inspect_daily_state(final_session)
+                        stats["daily_claimed"] = d_final["claimed"] or stats["daily_claimed"]
+                        stats["streak_day"] = d_final["day"]
+                        if d_final["streak"] is not None:
+                            stats["streak"] = d_final["streak"]
                     final_user = as_dict(final_session.get("user"))
                     pts = final_user.get("points")
                     if isinstance(pts, (int, float)):

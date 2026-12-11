@@ -100,7 +100,7 @@ def quiet_hours_remaining_seconds(
     Uses deterministic per-day jitter (+/- 25m) so sleep/wake boundaries shift naturally.
     """
     iv = intervals or {}
-    if not iv.get("quiet_hours_enabled", True):
+    if not iv.get("quiet_hours_enabled", False):
         return 0.0
 
     tz_offset = float(iv.get("quiet_hours_tz_offset", 1))
@@ -266,8 +266,8 @@ def _print_startup_banner(cfg: Dict[str, Any]) -> None:
     interval_h = float(resolve_routine_interval(cfg)) / 3600.0
     quiet_txt = (
         f"{iv.get('quiet_hours_start', '00:00')}–{iv.get('quiet_hours_end', '06:00')} UTC+{iv.get('quiet_hours_tz_offset', 1)}"
-        if iv.get("quiet_hours_enabled", True)
-        else "Off"
+        if iv.get("quiet_hours_enabled", False)
+        else "Off (24/7)"
     )
     tg_label = f"{tg_active}/{len(enabled)}" + (f" ({tg_revoked} REVOKED)" if tg_revoked else "")
     print(
@@ -627,9 +627,20 @@ async def run_daemon(config: Dict[str, Any]):
                     await hub.update_dashboard()
                 log.info(f"😴 Quiet hours active. Sleeping for {quiet_secs / 3600:.2f} hours before resuming...")
                 quiet_end = time.time() + quiet_secs
+                quiet_cfg_mtime = os.path.getmtime(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else 0.0
                 while time.time() < quiet_end and not stop_event.is_set():
                     if hub and (hub.daemon_paused or hub.is_running_cycle):
                         break
+                    try:
+                        cur_q_mtime = os.path.getmtime(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else 0.0
+                    except OSError:
+                        cur_q_mtime = quiet_cfg_mtime
+                    if cur_q_mtime != quiet_cfg_mtime:
+                        quiet_cfg_mtime = cur_q_mtime
+                        reloaded_cfg = _read_config_snapshot(current_cfg)
+                        if quiet_hours_remaining_seconds(reloaded_cfg.get("intervals")) <= 0:
+                            log.info("☀️ Quiet hours disabled — resuming 24/7 automation.")
+                            break
                     await asyncio.sleep(min(5, max(1, quiet_end - time.time())))
                 if hub:
                     hub.is_in_quiet_hours = False

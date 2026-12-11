@@ -49,6 +49,7 @@ from core.utils import (
     has_distinct_proxy_available,
     init_data_age_seconds,
     inspect_claim_timers,
+    inspect_daily_state,
     inspect_vault_state,
     is_in_cooldown,
     load_mtproto_proxy_pool,
@@ -72,6 +73,7 @@ _SUMMARY_PERSIST_KEYS = (
     "points_diff",
     "daily_claimed",
     "streak_day",
+    "streak",
     "vault_claimed",
     "vault_claimed_amt",
     "vault_status",
@@ -217,6 +219,12 @@ class TelegramHub:
             v_status = st.get("vault_status")
             if not v_status:
                 v_status = "claimed" if v_claimed_amt > 0 else (prev.get("vault_status") if is_quick else "unknown")
+            raw_streak = st.get("streak")
+            streak_val = (
+                raw_streak
+                if (isinstance(raw_streak, int) and not isinstance(raw_streak, bool) and raw_streak >= 0)
+                else prev.get("streak")
+            )
 
             if is_quick:
                 new_diff = int(st.get("points_diff") or 0)
@@ -229,6 +237,7 @@ class TelegramHub:
                         "points_diff": new_diff if new_diff != 0 else int(prev.get("points_diff") or 0),
                         "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
                         "streak_day": st.get("streak_day") or prev.get("streak_day") or 1,
+                        "streak": streak_val,
                         "vault_claimed": v_claimed_amt > 0,
                         "vault_claimed_amt": v_claimed_amt,
                         "vault_status": v_status or "unknown",
@@ -280,6 +289,7 @@ class TelegramHub:
                     "points_diff": int(st.get("points_diff") or 0),
                     "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
                     "streak_day": st.get("streak_day") or 1,
+                    "streak": streak_val,
                     "vault_claimed": v_claimed_amt > 0,
                     "vault_claimed_amt": v_claimed_amt,
                     "vault_status": v_status,
@@ -318,7 +328,7 @@ class TelegramHub:
         points = u.get("points")
         if not isinstance(points, int):
             return
-        daily = as_dict(sess.get("daily"))
+        d_state = inspect_daily_state(sess)
         hunt_raw = sess.get("hunt")
         hunt = as_dict(hunt_raw)
         boss = as_dict(sess.get("boss"))
@@ -334,8 +344,9 @@ class TelegramHub:
                 "final_points": points,
                 "stats": {
                     "points_diff": 0,
-                    "daily_claimed": not daily.get("ready", True),
-                    "streak_day": daily.get("day") or 1,
+                    "daily_claimed": d_state["claimed"],
+                    "streak_day": d_state["day"],
+                    "streak": d_state["streak"],
                     "vault_claimed": 0,
                     "vault_status": v_state["status"],
                     "vault_fill_pct": v_state["fill_pct"],
@@ -633,7 +644,12 @@ class TelegramHub:
             has_synced = bool(summary and "final_points" in summary)
             if has_synced:
                 day = summary.get("streak_day", 1)
-                streak_str = f"Day {day}/7 ✅" if summary.get("daily_claimed") else f"Day {day}/7 · Ready"
+                real_streak = summary.get("streak")
+                day_part = f"Day {day}/7 ✅" if summary.get("daily_claimed") else f"Day {day}/7 · Ready"
+                if isinstance(real_streak, int) and not isinstance(real_streak, bool) and real_streak >= 0:
+                    streak_str = f"{real_streak}d ({day_part})"
+                else:
+                    streak_str = day_part
                 vault_str = self._format_vault_status(summary, short=False)
                 h_tot = int(summary.get("hunt_total") if summary.get("hunt_total") is not None else 10)
                 codes_str = f"{summary.get('hunt_found', 0)}/{h_tot} Redeemed" if h_tot > 0 else "Event Ended"
@@ -827,6 +843,9 @@ class TelegramHub:
 
         acc_name = html.escape(acc.get("name", "Account"))
         s = as_dict(acc.get("settings"))
+        iv = as_dict(config.get("intervals"))
+        qh_on = bool(iv.get("quiet_hours_enabled", False))
+        sc_on = bool(iv.get("smart_claim_enabled", True))
         proxy_val = acc.get("proxy")
         proxy_short = html.escape(proxy_val.split("@")[-1]) if proxy_val else "Direct"
 
@@ -867,6 +886,10 @@ class TelegramHub:
             [
                 {"text": f"Eligibility {icon(s.get('auto_eligibility', True))}", "callback_data": "tog:auto_eligibility"},
                 {"text": "🔍 Check Elig", "callback_data": "check_elig_now"},
+            ],
+            [
+                {"text": f"🌙 Quiet Hrs {icon(qh_on)}", "callback_data": "tog_global:quiet_hours_enabled"},
+                {"text": f"⚡ Smart Claim {icon(sc_on)}", "callback_data": "tog_global:smart_claim_enabled"},
             ],
             [
                 {"text": "🌐 Proxy", "callback_data": "view_proxy"},
@@ -1641,7 +1664,7 @@ class TelegramHub:
             await self.answer_callback_query(cb_id)
             return
 
-        if data not in ("refresh_dashboard", "noop") and not data.startswith("tog:"):
+        if data not in ("refresh_dashboard", "noop") and not data.startswith(("tog:", "tog_global:")):
             self._last_notice = None
 
         preserve_auth_callbacks = {"otp_use_saved_phone"}
@@ -1716,6 +1739,24 @@ class TelegramHub:
                         fallback_name_key=f"name:{acc.get('name', 'Account')}",
                     )
                 await self.answer_callback_query(cb_id, f"Toggled {key}!")
+                await self.update_dashboard()
+
+        elif data.startswith("tog_global:"):
+            gkey = data.split("tog_global:", 1)[1]
+            if gkey in ("quiet_hours_enabled", "smart_claim_enabled"):
+                cfg = self.load_config()
+                intervals = cfg.setdefault("intervals", {})
+                default_val = False if gkey == "quiet_hours_enabled" else True
+                new_val = not bool(intervals.get(gkey, default_val))
+                intervals[gkey] = new_val
+                self.save_config(cfg)
+                if gkey == "quiet_hours_enabled":
+                    if not new_val:
+                        self.is_in_quiet_hours = False
+                    toast = "🌙 Quiet Hours ON" if new_val else "☀️ Quiet Hours OFF — running 24/7"
+                else:
+                    toast = "⚡ Smart Claim ON" if new_val else "⚡ Smart Claim OFF"
+                await self.answer_callback_query(cb_id, toast)
                 await self.update_dashboard()
 
         elif data in ("acc_next", "acc_prev"):

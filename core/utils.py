@@ -637,7 +637,7 @@ def default_intervals() -> Dict[str, Any]:
         "smart_claim_jitter_max_seconds": 480.0,
         "smart_claim_min_gap_seconds": 600.0,
         "startup_prompt_timeout_seconds": 10,
-        "quiet_hours_enabled": True,
+        "quiet_hours_enabled": False,
         "quiet_hours_start": "00:00",
         "quiet_hours_end": "06:00",
         "quiet_hours_tz_offset": 1,
@@ -1216,6 +1216,34 @@ def inspect_claim_timers(
         "vault_ready_ts": vault_ready_ts,
         "spin_ready_ts": spin_ready_ts,
         "daily_ready_ts": daily_ready_ts,
+    }
+
+
+def inspect_daily_state(session_resp: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Parses My Age `S.daily` state accurately:
+      - `ready`: bool (whether today's daily check-in is currently claimable)
+      - `claimed`: bool (`not ready`)
+      - `day`: 1..7 weekly reward slot (uses `claimedDay` when already claimed so it is not off-by-one)
+      - `streak`: real consecutive daily streak count (0+ int, or None when unavailable)
+    """
+    daily = as_dict(as_dict(session_resp).get("daily"))
+    ready = bool(daily.get("ready", True))
+    if ready:
+        raw_day = _parse_int_field(daily.get("day"))
+    else:
+        raw_day = _parse_int_field(daily.get("claimedDay"))
+        if raw_day is None or raw_day <= 0:
+            raw_day = _parse_int_field(daily.get("day"))
+    day = raw_day if (raw_day is not None and raw_day > 0) else 1
+
+    raw_streak = _parse_int_field(daily.get("streak"))
+    streak = max(0, raw_streak) if raw_streak is not None else None
+    return {
+        "ready": ready,
+        "claimed": not ready,
+        "day": day,
+        "streak": streak,
     }
 
 

@@ -18,7 +18,7 @@
     "smart_claim_jitter_max_seconds": 480.0,
     "smart_claim_min_gap_seconds": 600.0,
     "startup_prompt_timeout_seconds": 10,
-    "quiet_hours_enabled": true,
+    "quiet_hours_enabled": false,
     "quiet_hours_start": "00:00",
     "quiet_hours_end": "06:00",
     "quiet_hours_tz_offset": 1
