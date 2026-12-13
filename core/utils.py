@@ -1247,6 +1247,81 @@ def inspect_daily_state(session_resp: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def parse_gram_balance(session_resp: Dict[str, Any]) -> Optional[float]:
+    """Extracts non-negative `user.gram` balance from /api/session (None if absent/invalid)."""
+    user = as_dict(as_dict(session_resp).get("user"))
+    val = _parse_float_field(user.get("gram"))
+    if val is None or not math.isfinite(val):
+        return None
+    return max(0.0, float(val))
+
+
+def format_gram(amount: Any) -> str:
+    """
+    Formats GRAM balances matching My Age's frontend:
+    truncates to 4 decimals (floor), adds commas, and trims trailing zeros.
+    """
+    val = _parse_float_field(amount)
+    if val is None or not math.isfinite(val) or val <= 0:
+        return "0"
+    truncated = math.floor((val + 1e-12) * 10_000) / 10_000
+    formatted = f"{truncated:,.4f}".rstrip("0").rstrip(".")
+    return formatted or "0"
+
+
+def normalize_league_snapshot(raw: Any) -> Optional[Dict[str, Any]]:
+    """Normalizes a My Age `S.league` object or persisted snapshot into a clean dict."""
+    if not isinstance(raw, dict):
+        return None
+    name_raw = raw.get("name")
+    if not isinstance(name_raw, str) or not name_raw.strip():
+        return None
+    name = name_raw.strip()
+    raw_tier = _parse_int_field(raw.get("tier"))
+    tier = max(0, raw_tier) if raw_tier is not None else 0
+    joined = bool(raw.get("joined"))
+    raw_place = _parse_int_field(raw.get("place"))
+    place = raw_place if (joined and raw_place is not None and raw_place > 0) else None
+    raw_size = _parse_int_field(raw.get("size"))
+    size = raw_size if (raw_size is not None and raw_size > 0) else None
+    return {
+        "name": name,
+        "tier": tier,
+        "joined": joined,
+        "place": place,
+        "size": size,
+    }
+
+
+def inspect_league_state(session_resp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Extracts normalized AGE League info (`name`, `tier`, `joined`, `place`, `size`) from /api/session."""
+    return normalize_league_snapshot(as_dict(session_resp).get("league"))
+
+
+def format_league_summary(league: Any) -> str:
+    """
+    Formats an AGE League snapshot concisely for Telegram Hub mobile cards:
+      - Joined:   `Golden Age · #3/30 ⬆️` / `Diamond Age · #1/30` / `Bronze Age · #28/30 ⬇️`
+      - Unjoined: `Stone Age · Unranked`
+    """
+    snap = normalize_league_snapshot(league)
+    if not snap:
+        return "Not synced"
+    name = snap["name"]
+    tier = snap["tier"]
+    place = snap["place"]
+    size = snap["size"]
+    if snap["joined"] and place is not None:
+        pos = f"#{place}/{size}" if size else f"#{place}"
+        zone = ""
+        if place <= 5 and tier < 4:
+            zone = " ⬆️"
+        elif size is not None and size >= 15 and tier > 0 and place > size - 5:
+            zone = " ⬇️"
+        return f"{name} · {pos}{zone}"
+    return f"{name} · Unranked"
+
+
 PENDING_REFERRAL_TTL_SECONDS = 48 * 3600
 RECENT_REFERRAL_CHAIN_GUARD_SECONDS = 24 * 3600
 

@@ -44,19 +44,24 @@ from core.utils import (
     extract_tg_user_id,
     format_duration_short,
     format_eligibility_summary,
+    format_gram,
+    format_league_summary,
     get_cooldown_entry,
     get_referrer_candidates,
     has_distinct_proxy_available,
     init_data_age_seconds,
     inspect_claim_timers,
     inspect_daily_state,
+    inspect_league_state,
     inspect_vault_state,
     is_in_cooldown,
     load_mtproto_proxy_pool,
     load_proxy_pool,
     normalize_eligibility_snapshot,
+    normalize_league_snapshot,
     normalize_phone,
     normalize_proxy_url,
+    parse_gram_balance,
     parse_myage_invite_link,
     pick_unused_proxy,
     prune_pending_referrals,
@@ -71,6 +76,8 @@ from core.wallet import short_wallet_address
 _SUMMARY_PERSIST_KEYS = (
     "final_points",
     "points_diff",
+    "gram",
+    "league",
     "daily_claimed",
     "streak_day",
     "streak",
@@ -225,6 +232,14 @@ class TelegramHub:
                 if (isinstance(raw_streak, int) and not isinstance(raw_streak, bool) and raw_streak >= 0)
                 else prev.get("streak")
             )
+            raw_gram = st.get("gram")
+            gram_val = (
+                max(0.0, float(raw_gram))
+                if (isinstance(raw_gram, (int, float)) and not isinstance(raw_gram, bool))
+                else prev.get("gram")
+            )
+            league_now = normalize_league_snapshot(st.get("league"))
+            league_val = league_now if league_now is not None else normalize_league_snapshot(prev.get("league"))
 
             if is_quick:
                 new_diff = int(st.get("points_diff") or 0)
@@ -235,6 +250,8 @@ class TelegramHub:
                     {
                         "final_points": res_d.get("final_points"),
                         "points_diff": new_diff if new_diff != 0 else int(prev.get("points_diff") or 0),
+                        "gram": gram_val,
+                        "league": league_val,
                         "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
                         "streak_day": st.get("streak_day") or prev.get("streak_day") or 1,
                         "streak": streak_val,
@@ -287,6 +304,8 @@ class TelegramHub:
                 self.account_summaries[account_name] = {
                     "final_points": res_d.get("final_points"),
                     "points_diff": int(st.get("points_diff") or 0),
+                    "gram": gram_val,
+                    "league": league_val,
                     "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
                     "streak_day": st.get("streak_day") or 1,
                     "streak": streak_val,
@@ -361,6 +380,8 @@ class TelegramHub:
                     "chests": sess.get("chests") if isinstance(sess.get("chests"), dict) else None,
                     "boss_status": "Live" if boss.get("status") == "live" else "Event Ended",
                     "wallet": u.get("wallet"),
+                    "gram": parse_gram_balance(sess),
+                    "league": inspect_league_state(sess),
                     "invite_url": parsed_inv["url"] if parsed_inv else None,
                     "friends_count": int(friends_obj.get("count") or 0),
                     "friends_waiting": int(friends_obj.get("waiting") or 0),
@@ -560,6 +581,7 @@ class TelegramHub:
 
         synced_points: List[int] = []
         synced_diffs: List[int] = []
+        synced_grams: List[float] = []
         eligible_count = 0
         for i, acc in enumerate(accounts):
             acc_name = acc.get("name", f"Account #{i + 1}")
@@ -567,6 +589,9 @@ class TelegramHub:
             if isinstance(s.get("final_points"), int):
                 synced_points.append(s["final_points"])
                 synced_diffs.append(int(s.get("points_diff") or 0))
+            raw_g = s.get("gram")
+            if isinstance(raw_g, (int, float)) and not isinstance(raw_g, bool):
+                synced_grams.append(max(0.0, float(raw_g)))
             elig_snap = normalize_eligibility_snapshot(s.get("eligibility") or acc.get("eligibility"))
             if elig_snap and elig_snap.get("eligible"):
                 eligible_count += 1
@@ -577,6 +602,8 @@ class TelegramHub:
             tot_diff = sum(synced_diffs)
             diff_str = f" (+{tot_diff:,})" if tot_diff > 0 else (f" ({tot_diff:,})" if tot_diff < 0 else "")
             header_rows.append(f"💰 <b>Total:</b> <code>{tot_age:,} AGE{diff_str}</code>")
+        if synced_grams:
+            header_rows.append(f"🪙 <b>GRAM:</b> <code>{format_gram(sum(synced_grams))} GRAM</code>")
 
         if total_accs > 0:
             elig_tail = " ✅" if eligible_count == total_accs else " accounts"
@@ -724,8 +751,22 @@ class TelegramHub:
             idx_prefix = f"<code>{idx + 1}/{total_accs}</code> · " if total_accs > 1 else ""
             lines.append(f"👤 {idx_prefix}<b>{safe_name}</b>{disabled_tag}")
 
+            raw_gram = summary.get("gram")
+            if isinstance(raw_gram, (int, float)) and not isinstance(raw_gram, bool):
+                gram_str = f"{format_gram(raw_gram)} GRAM"
+            else:
+                gram_str = "Waiting..."
+
+            lg_snap = normalize_league_snapshot(summary.get("league"))
+            if lg_snap:
+                league_str = html.escape(format_league_summary(lg_snap))
+            else:
+                league_str = "—" if has_synced else "Not synced"
+
             card_rows = [
                 f"💰 <b>Balance:</b> <code>{points_str}</code>",
+                f"🪙 <b>GRAM:</b> <code>{gram_str}</code>",
+                f"🏆 <b>League:</b> {league_str}",
                 f"🔐 <b>Session:</b> {auth_str}",
                 f"💎 <b>Wallet:</b> <code>{html.escape(wallet_str)}</code>",
                 f"🎯 <b>Eligible:</b> {html.escape(elig_compact)}",

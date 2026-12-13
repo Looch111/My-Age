@@ -28,11 +28,13 @@ from core.utils import (
     init_data_age_seconds,
     inspect_claim_timers,
     inspect_daily_state,
+    inspect_league_state,
     inspect_vault_state,
     is_in_cooldown,
     mark_proxy_bad,
     normalize_eligibility_snapshot,
     normalize_proxy_url,
+    parse_gram_balance,
     parse_myage_invite_link,
     parse_telegram_join_target,
     pick_unused_proxy,
@@ -1316,6 +1318,8 @@ class AccountWorker:
             "achievements_claimed": 0,
             "wallet": user.get("wallet") or as_dict(self.config.get("wallet")).get("address"),
             "wallet_connected": False,
+            "gram": parse_gram_balance(session_resp),
+            "league": inspect_league_state(session_resp),
             "invite_url": ref_sync.get("invite_url"),
             "friends_count": ref_sync.get("friends_count", 0),
             "friends_waiting": ref_sync.get("friends_waiting", 0),
@@ -1453,6 +1457,12 @@ class AccountWorker:
                         stats["streak_day"] = d_final["day"]
                         if d_final["streak"] is not None:
                             stats["streak"] = d_final["streak"]
+                    gram_final = parse_gram_balance(final_session)
+                    if gram_final is not None:
+                        stats["gram"] = gram_final
+                    league_final = inspect_league_state(final_session)
+                    if league_final is not None:
+                        stats["league"] = league_final
                 final_user = as_dict(final_session.get("user"))
                 pts = final_user.get("points")
                 if isinstance(pts, (int, float)):
@@ -1546,6 +1556,8 @@ class AccountWorker:
             "vault_full_ts": v_state["full_local_ts"],
             "spins_count": 0,
             "wallet": user.get("wallet") or as_dict(self.config.get("wallet")).get("address"),
+            "gram": parse_gram_balance(session_resp),
+            "league": inspect_league_state(session_resp),
             "invite_url": ref_sync.get("invite_url"),
             "friends_count": ref_sync.get("friends_count", 0),
             "friends_waiting": ref_sync.get("friends_waiting", 0),
@@ -1591,6 +1603,12 @@ class AccountWorker:
                         stats["streak_day"] = d_final["day"]
                         if d_final["streak"] is not None:
                             stats["streak"] = d_final["streak"]
+                    gram_final = parse_gram_balance(final_session)
+                    if gram_final is not None:
+                        stats["gram"] = gram_final
+                    league_final = inspect_league_state(final_session)
+                    if league_final is not None:
+                        stats["league"] = league_final
                     final_user = as_dict(final_session.get("user"))
                     pts = final_user.get("points")
                     if isinstance(pts, (int, float)):
