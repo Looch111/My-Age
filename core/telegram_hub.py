@@ -603,7 +603,7 @@ class TelegramHub:
             diff_str = f" (+{tot_diff:,})" if tot_diff > 0 else (f" ({tot_diff:,})" if tot_diff < 0 else "")
             header_rows.append(f"💰 <b>Total:</b> <code>{tot_age:,} AGE{diff_str}</code>")
         if synced_grams:
-            header_rows.append(f"🪙 <b>GRAM:</b> <code>{format_gram(sum(synced_grams))} GRAM</code>")
+            header_rows.append(f"🪙 <b>Total GRAM:</b> <code>{format_gram(sum(synced_grams))} GRAM</code>")
 
         if total_accs > 0:
             elig_tail = " ✅" if eligible_count == total_accs else " accounts"
