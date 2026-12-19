@@ -131,7 +131,7 @@ class TelegramHub:
         self._dashboard_lock = asyncio.Lock()
 
         self.dashboard_message_id: Optional[int] = None
-        self.active_view: str = "main"  # main | overview | settings | auth | logs | proxy | confirm_delete | add_account
+        self.active_view: str = "main"  # main | overview | settings | auth | proxy | confirm_delete | add_account
         self.selected_account_idx: int = 0
         self.user_state: Optional[str] = None
         self.temp_prompt_id: Optional[int] = None
@@ -178,7 +178,7 @@ class TelegramHub:
                     data = json.load(f)
                     self.dashboard_message_id = data.get("dashboard_message_id")
                     self.active_view = data.get("active_view", "main")
-                    if self.active_view not in ("main", "overview", "settings", "auth", "logs", "proxy"):
+                    if self.active_view not in ("main", "overview", "settings", "auth", "proxy"):
                         self.active_view = "main"
                     self.selected_account_idx = data.get("selected_account_idx", 0)
                     self.daemon_paused = data.get("daemon_paused", False)
@@ -863,16 +863,21 @@ class TelegramHub:
             row2.append({"text": "⚙️ Settings", "callback_data": "view_settings"})
             keyboard.append(row2)
 
-        keyboard.append([
-            {"text": "➕ Add Account", "callback_data": "add_account"},
-            {"text": "📜 Live Logs", "callback_data": "view_logs"},
-        ])
-
         pause_text = "▶️ Resume" if self.daemon_paused else "⏸️ Pause"
-        keyboard.append([
-            {"text": pause_text, "callback_data": "toggle_pause"},
-            {"text": "🔄 Refresh", "callback_data": "refresh_dashboard"},
-        ])
+        if accounts:
+            keyboard.append([
+                {"text": "➕ Add", "callback_data": "add_account"},
+                {"text": pause_text, "callback_data": "toggle_pause"},
+                {"text": "🔄 Refresh", "callback_data": "refresh_dashboard"},
+            ])
+        else:
+            keyboard.append([
+                {"text": "➕ Add Account", "callback_data": "add_account"},
+            ])
+            keyboard.append([
+                {"text": pause_text, "callback_data": "toggle_pause"},
+                {"text": "🔄 Refresh", "callback_data": "refresh_dashboard"},
+            ])
 
         return "\n".join(lines), keyboard
 
@@ -1331,42 +1336,6 @@ class TelegramHub:
         keyboard.append([{"text": "◀ Back to Hub", "callback_data": "view_main"}])
         return "\n".join(lines), keyboard
 
-    def render_logs_view(self) -> tuple[str, List[List[Dict[str, str]]]]:
-        log_file = "logs/myage.log"
-        lines = [
-            "📜 <b>RECENT ACTIVITY LOGS</b>\n",
-        ]
-
-        if os.path.exists(log_file):
-            with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
-                all_lines = f.readlines()
-                recent = all_lines[-8:] if len(all_lines) >= 8 else all_lines
-                if recent:
-                    clean_recent = []
-                    for l in recent:
-                        text = l.strip()
-                        if "]: " in text:
-                            parts = text.split("]: ", 1)
-                            entry = f"• {parts[1]}"
-                        else:
-                            entry = f"• {text}"
-                        if len(entry) > 120:
-                            entry = entry[:117] + "..."
-                        clean_recent.append(html.escape(entry))
-                    lines.append("<code>" + "\n".join(clean_recent) + "</code>\n")
-                else:
-                    lines.append("<i>No logs recorded yet.</i>\n")
-        else:
-            lines.append("<i>No logs recorded yet.</i>\n")
-
-        keyboard = [
-            [
-                {"text": "🔄 Refresh Logs", "callback_data": "view_logs"},
-                {"text": "◀ Back to Hub", "callback_data": "view_main"},
-            ]
-        ]
-        return "\n".join(lines), keyboard
-
     # ───────────── Single-Bubble Update Engine ─────────────
 
     async def update_dashboard(self, force_new: bool = False):
@@ -1380,8 +1349,6 @@ class TelegramHub:
                 text, keyboard = self.render_settings_view(cfg)
             elif self.active_view == "auth":
                 text, keyboard = self.render_auth_view(cfg)
-            elif self.active_view == "logs":
-                text, keyboard = self.render_logs_view()
             elif self.active_view == "proxy":
                 text, keyboard = self.render_proxy_view(cfg)
             elif self.active_view == "confirm_delete":
@@ -1793,7 +1760,6 @@ class TelegramHub:
             "view_overview",
             "view_settings",
             "view_auth",
-            "view_logs",
             "view_proxy",
             "view_confirm_delete",
         ):
@@ -1802,7 +1768,6 @@ class TelegramHub:
                 "view_overview": "overview",
                 "view_settings": "settings",
                 "view_auth": "auth",
-                "view_logs": "logs",
                 "view_proxy": "proxy",
                 "view_confirm_delete": "confirm_delete",
             }
