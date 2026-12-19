@@ -1301,13 +1301,13 @@ def inspect_league_state(session_resp: Dict[str, Any]) -> Optional[Dict[str, Any
 def format_league_summary(league: Any) -> str:
     """
     Formats an AGE League snapshot concisely for Telegram Hub mobile cards:
-      - Joined:   `Golden Age · #3/30 ⬆️` / `Diamond Age · #1/30` / `Bronze Age · #28/30 ⬇️`
-      - Unjoined: `Stone Age · Unranked`
+      - Joined:   `Golden · #3/30 ⬆️` / `Diamond · #1/30` / `Bronze · #28/30 ⬇️`
+      - Unjoined: `Stone · Unranked`
     """
     snap = normalize_league_snapshot(league)
     if not snap:
         return "Not synced"
-    name = snap["name"]
+    name = re.sub(r"\s+Age$", "", snap["name"], flags=re.IGNORECASE).strip() or snap["name"]
     tier = snap["tier"]
     place = snap["place"]
     size = snap["size"]
@@ -1322,111 +1322,104 @@ def format_league_summary(league: Any) -> str:
     return f"{name} · Unranked"
 
 
-def _format_compact_int(val: int) -> str:
-    """Formats non-negative integer compactly for mobile lines (e.g. '8,200', '14.5K', '1.2M')."""
-    n = max(0, int(val))
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.1f}".rstrip("0").rstrip(".") + "M"
-    if n >= 10_000:
-        return f"{n / 1_000:.1f}".rstrip("0").rstrip(".") + "K"
-    return f"{n:,}"
+def format_compact_number(val: Any) -> str:
+    """Formats large integer counts compactly for tight mobile rows (e.g. 12500 -> '12.5K')."""
+    n = _parse_float_field(val)
+    if n is None or not math.isfinite(n):
+        return "0"
+    sign = "-" if n < 0 else ""
+    a = abs(n)
+    if a >= 1_000_000_000:
+        s = f"{a / 1_000_000_000:.2f}".rstrip("0").rstrip(".")
+        return f"{sign}{s}B"
+    if a >= 1_000_000:
+        s = f"{a / 1_000_000:.2f}".rstrip("0").rstrip(".")
+        return f"{sign}{s}M"
+    if a >= 10_000:
+        s = f"{a / 1_000:.1f}".rstrip("0").rstrip(".")
+        return f"{sign}{s}K"
+    return f"{sign}{int(round(a)):,}"
 
 
-def normalize_alloc_snapshot(raw: Any) -> Optional[Dict[str, Any]]:
+def normalize_allocation_snapshot(raw: Any) -> Optional[Dict[str, Any]]:
     """
-    Normalizes a My Age `S.alloc` snapshot object (or persisted Hub summary dict)
-    into a clean, JSON-safe dict. Returns None when absent or invalid.
+    Normalizes My Age `S.alloc` (Dec 17 snapshot allocation & post-snapshot pool)
+    into a clean, JSON-safe snapshot dict.
     """
     if not isinstance(raw, dict):
         return None
-    if not any(k in raw for k in ("in", "in_snap", "tokens", "points", "after", "base", "real", "ready")):
+    if not any(k in raw for k in ("in", "tokens", "after", "points", "ready")):
         return None
 
-    in_raw = raw["in"] if "in" in raw else raw.get("in_snap", False)
+    in_snap = bool(raw.get("in"))
+    real_ok = bool(raw.get("real"))
+    base_ok = bool(raw.get("base"))
+    ready = bool(raw.get("ready"))
+    wallet_ok = bool(raw.get("wallet"))
     tokens = max(0, _parse_int_field(raw.get("tokens")) or 0)
     points = max(0, _parse_int_field(raw.get("points")) or 0)
     counted = max(0, _parse_int_field(raw.get("counted")) or 0)
     after = max(0, _parse_int_field(raw.get("after")) or 0)
+    ahead_raw = _parse_int_field(raw.get("ahead"))
+    ahead = ahead_raw if (ahead_raw is not None and 0 <= ahead_raw <= 100) else None
     og_score = _parse_int_field(raw.get("ogScore") if "ogScore" in raw else raw.get("og_score"))
-    og_pct = max(0.0, _parse_float_field(raw.get("ogPct") if "ogPct" in raw else raw.get("og_pct")) or 0.0)
-    pass_pct = max(0.0, _parse_float_field(raw.get("passPct") if "passPct" in raw else raw.get("pass_pct")) or 0.0)
-    min_score = _parse_int_field(raw.get("score"))
-    ahead = _parse_int_field(raw.get("ahead"))
-    if ahead is not None and ahead < 0:
-        ahead = None
-    clean_ms = _parse_int_field(raw.get("clean"))
-    if clean_ms is not None and clean_ms <= 0:
-        clean_ms = None
-    at_ms = _parse_int_field(raw.get("at"))
-    if at_ms is not None and at_ms <= 0:
-        at_ms = None
+    pass_pct = _parse_int_field(raw.get("passPct") if "passPct" in raw else raw.get("pass_pct")) or 0
+    cleaning = bool(raw.get("clean") or raw.get("cleaning"))
 
     return {
-        "in_snap": bool(in_raw),
-        "base": bool(raw.get("base")),
-        "real": bool(raw.get("real")),
-        "wallet": bool(raw.get("wallet")),
-        "ready": bool(raw.get("ready")),
+        "in": in_snap,
+        "real": real_ok,
+        "base": base_ok,
+        "ready": ready,
+        "wallet": wallet_ok,
         "tokens": tokens,
         "points": points,
         "counted": counted,
-        "og_score": og_score,
-        "og_pct": round(og_pct, 2),
-        "pass_pct": round(pass_pct, 2),
-        "score": min_score,
         "after": after,
         "ahead": ahead,
-        "clean": clean_ms,
-        "at": at_ms,
+        "og_score": og_score,
+        "pass_pct": max(0, pass_pct),
+        "cleaning": cleaning,
     }
 
 
-def inspect_alloc_state(session_resp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def inspect_allocation_state(session_resp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Extracts normalized `$AGE` snapshot allocation (`S.alloc`) from /api/session."""
-    return normalize_alloc_snapshot(as_dict(session_resp).get("alloc"))
+    return normalize_allocation_snapshot(as_dict(session_resp).get("alloc"))
 
 
-def format_alloc_summary(alloc: Any, now_ms: Optional[int] = None) -> str:
+def format_allocation_summary(alloc: Any) -> Optional[str]:
     """
-    Formats a normalized `S.alloc` snapshot concisely for mobile Telegram Hub cards:
-      - Ready pool allocation: `12,450 (×1.5 · +8,200)` (adds ` ⏳` while cleanup runs)
-      - Post-snapshot account: `Post-snap (+8,200 pts)`
-      - Excluded / pending:    `Not in pool (check)`, `Below OG score`, `Calculating…`
+    Formats `$AGE` allocation compactly (<= 22 chars) so it never wraps on mobile:
+      - Ready + top half: `24,100 (Top 18%)`
+      - Ready (cleaning): `24,100 ⏳`
+      - Failed check:     `⚠️ Not in pool`
+      - Post-snap joiner: `Post-snap (+3,200)`
     """
-    snap = normalize_alloc_snapshot(alloc)
+    snap = normalize_allocation_snapshot(alloc)
     if not snap:
-        return "Not synced"
-
-    if not snap["in_snap"]:
-        return f"Post-snap (+{_format_compact_int(snap['after'])} pts)"
-    if not snap["real"]:
-        return "❌ Not in pool (check)"
-    if not snap["base"]:
-        return "❌ Below OG score"
+        return None
+    if not snap["in"]:
+        after = snap["after"]
+        if after > 0:
+            after_txt = format_compact_number(after) if after >= 100_000 else f"{after:,}"
+            return f"Post-snap (+{after_txt})"
+        return "Post-snap pool"
+    if not snap["real"] or not snap["base"]:
+        return "⚠️ Not in pool"
     if not snap["ready"]:
-        return "⏳ Calculating…"
+        return "⏳ Preparing..."
 
-    tokens = snap["tokens"]
-    points = snap["points"]
-    counted = snap["counted"]
-    after = snap["after"]
-
-    if points > 0 and counted > 0:
-        mult = round(counted / points, 2)
-    else:
-        mult = round((1.0 + snap["og_pct"] / 100.0) * (1.0 + snap["pass_pct"] / 100.0), 2)
-
-    extras = []
-    if mult > 1.0:
-        extras.append(f"×{mult:g}")
-    if after > 0:
-        extras.append(f"+{_format_compact_int(after)}")
-
-    ref_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    cleanup_tail = " · ⏳" if (snap["clean"] is not None and snap["clean"] > ref_ms) else ""
-    if extras:
-        return f"{tokens:,} ({' · '.join(extras)}){cleanup_tail}"
-    return f"{tokens:,}{cleanup_tail}"
+    tok = snap["tokens"]
+    tok_txt = format_compact_number(tok) if tok >= 10_000_000 else f"{tok:,}"
+    ahead = snap.get("ahead")
+    if ahead is not None and ahead >= 50:
+        top_pct = max(1, 100 - int(ahead))
+        res = f"{tok_txt} (Top {top_pct}%)"
+        if len(res) <= 21:
+            return res
+    suffix = " ⏳" if snap.get("cleaning") else ""
+    return f"{tok_txt}{suffix}"
 
 
 PENDING_REFERRAL_TTL_SECONDS = 48 * 3600

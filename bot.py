@@ -26,7 +26,7 @@ from core.utils import (
     format_eligibility_summary,
     get_cooldown_entry,
     init_data_age_seconds,
-    inspect_alloc_state,
+    inspect_allocation_state,
     inspect_claim_timers,
     inspect_daily_state,
     inspect_league_state,
@@ -1321,7 +1321,7 @@ class AccountWorker:
             "wallet_connected": False,
             "gram": parse_gram_balance(session_resp),
             "league": inspect_league_state(session_resp),
-            "alloc": inspect_alloc_state(session_resp),
+            "alloc": inspect_allocation_state(session_resp),
             "invite_url": ref_sync.get("invite_url"),
             "friends_count": ref_sync.get("friends_count", 0),
             "friends_waiting": ref_sync.get("friends_waiting", 0),
@@ -1465,7 +1465,7 @@ class AccountWorker:
                     league_final = inspect_league_state(final_session)
                     if league_final is not None:
                         stats["league"] = league_final
-                    alloc_final = inspect_alloc_state(final_session)
+                    alloc_final = inspect_allocation_state(final_session)
                     if alloc_final is not None:
                         stats["alloc"] = alloc_final
                 final_user = as_dict(final_session.get("user"))
@@ -1563,7 +1563,7 @@ class AccountWorker:
             "wallet": user.get("wallet") or as_dict(self.config.get("wallet")).get("address"),
             "gram": parse_gram_balance(session_resp),
             "league": inspect_league_state(session_resp),
-            "alloc": inspect_alloc_state(session_resp),
+            "alloc": inspect_allocation_state(session_resp),
             "invite_url": ref_sync.get("invite_url"),
             "friends_count": ref_sync.get("friends_count", 0),
             "friends_waiting": ref_sync.get("friends_waiting", 0),
@@ -1615,7 +1615,7 @@ class AccountWorker:
                     league_final = inspect_league_state(final_session)
                     if league_final is not None:
                         stats["league"] = league_final
-                    alloc_final = inspect_alloc_state(final_session)
+                    alloc_final = inspect_allocation_state(final_session)
                     if alloc_final is not None:
                         stats["alloc"] = alloc_final
                     final_user = as_dict(final_session.get("user"))

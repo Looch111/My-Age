@@ -42,7 +42,8 @@ from core.utils import (
     extract_init_data_from_url,
     extract_proxy_host_and_subnet,
     extract_tg_user_id,
-    format_alloc_summary,
+    format_allocation_summary,
+    format_compact_number,
     format_duration_short,
     format_eligibility_summary,
     format_gram,
@@ -51,7 +52,7 @@ from core.utils import (
     get_referrer_candidates,
     has_distinct_proxy_available,
     init_data_age_seconds,
-    inspect_alloc_state,
+    inspect_allocation_state,
     inspect_claim_timers,
     inspect_daily_state,
     inspect_league_state,
@@ -59,7 +60,7 @@ from core.utils import (
     is_in_cooldown,
     load_mtproto_proxy_pool,
     load_proxy_pool,
-    normalize_alloc_snapshot,
+    normalize_allocation_snapshot,
     normalize_eligibility_snapshot,
     normalize_league_snapshot,
     normalize_phone,
@@ -244,8 +245,8 @@ class TelegramHub:
             )
             league_now = normalize_league_snapshot(st.get("league"))
             league_val = league_now if league_now is not None else normalize_league_snapshot(prev.get("league"))
-            alloc_now = normalize_alloc_snapshot(st.get("alloc"))
-            alloc_val = alloc_now if alloc_now is not None else normalize_alloc_snapshot(prev.get("alloc"))
+            alloc_now = normalize_allocation_snapshot(st.get("alloc"))
+            alloc_val = alloc_now if alloc_now is not None else normalize_allocation_snapshot(prev.get("alloc"))
 
             if is_quick:
                 new_diff = int(st.get("points_diff") or 0)
@@ -390,7 +391,7 @@ class TelegramHub:
                     "wallet": u.get("wallet"),
                     "gram": parse_gram_balance(sess),
                     "league": inspect_league_state(sess),
-                    "alloc": inspect_alloc_state(sess),
+                    "alloc": inspect_allocation_state(sess),
                     "invite_url": parsed_inv["url"] if parsed_inv else None,
                     "friends_count": int(friends_obj.get("count") or 0),
                     "friends_waiting": int(friends_obj.get("waiting") or 0),
@@ -529,7 +530,7 @@ class TelegramHub:
                     pct = min(99, max(0, int((elapsed * 100) // dur)))
                 rem_txt = html.escape(format_duration_short(rem))
                 pct_txt = f"{int(pct)}%" if pct is not None else "Filling"
-                return f"🏦 {pct_txt} ({rem_txt})" if short else f"Filling {pct_txt} (~{rem_txt})"
+                return f"🏦 {pct_txt}" if short else f"Filling {pct_txt} ({rem_txt})"
             return "🏦 Filling" if short else "Filling..."
 
         if v_status == "ready":
@@ -602,9 +603,9 @@ class TelegramHub:
             raw_g = s.get("gram")
             if isinstance(raw_g, (int, float)) and not isinstance(raw_g, bool):
                 synced_grams.append(max(0.0, float(raw_g)))
-            alloc_snap = normalize_alloc_snapshot(s.get("alloc"))
-            if alloc_snap and alloc_snap["in_snap"] and alloc_snap["base"] and alloc_snap["real"] and alloc_snap["ready"]:
-                synced_alloc_tokens.append(alloc_snap["tokens"])
+            a_snap = normalize_allocation_snapshot(s.get("alloc"))
+            if a_snap and a_snap["in"] and a_snap["real"] and a_snap["base"] and a_snap["ready"]:
+                synced_alloc_tokens.append(a_snap["tokens"])
             elig_snap = normalize_eligibility_snapshot(s.get("eligibility") or acc.get("eligibility"))
             if elig_snap and elig_snap.get("eligible"):
                 eligible_count += 1
@@ -614,14 +615,20 @@ class TelegramHub:
             tot_age = sum(synced_points)
             tot_diff = sum(synced_diffs)
             diff_str = f" (+{tot_diff:,})" if tot_diff > 0 else (f" ({tot_diff:,})" if tot_diff < 0 else "")
-            header_rows.append(f"💰 <b>Total:</b> <code>{tot_age:,} AGE{diff_str}</code>")
+            tot_val = f"{tot_age:,} AGE{diff_str}"
+            if len(tot_val) > 23 and tot_diff != 0:
+                c_diff = format_compact_number(abs(tot_diff))
+                sign = "+" if tot_diff > 0 else "-"
+                tot_val = f"{tot_age:,} AGE ({sign}{c_diff})"
+            header_rows.append(f"💰 <b>Total:</b> <code>{tot_val}</code>")
         if synced_alloc_tokens:
-            header_rows.append(f"🎁 <b>Total $\u200bAGE:</b> <code>{sum(synced_alloc_tokens):,}</code>")
+            tot_alloc = sum(synced_alloc_tokens)
+            header_rows.append(f"🎁 <b>Alloc:</b> <code>{tot_alloc:,} $\u200bAGE</code>")
         if synced_grams:
-            header_rows.append(f"🪙 <b>Total GRAM:</b> <code>{format_gram(sum(synced_grams))} GRAM</code>")
+            header_rows.append(f"🪙 <b>Total GRAM:</b> <code>{format_gram(sum(synced_grams))}</code>")
 
         if total_accs > 0:
-            elig_tail = " ✅" if eligible_count == total_accs else " accounts"
+            elig_tail = " ✅" if eligible_count == total_accs else ""
             header_rows.append(f"🎯 <b>Eligible:</b> <b>{eligible_count} / {total_accs}</b>{elig_tail}")
         else:
             header_rows.append("👥 <b>Accounts:</b> 0")
@@ -640,7 +647,7 @@ class TelegramHub:
             minutes, _ = divmod(remainder, 60)
             if self.next_run_label and not self.is_in_quiet_hours:
                 if hours > 0:
-                    dur = f"{hours}h {minutes:02d}m"
+                    dur = f"{hours}h{minutes:02d}m"
                 elif diff < 60:
                     dur = "<1m"
                 else:
@@ -672,7 +679,8 @@ class TelegramHub:
         else:
             idx, acc = self._get_selected_account(config)
             acc_name = acc.get("name", f"Account #{idx + 1}")
-            safe_name = self._safe_display_name(acc_name, max_len=22)
+            is_enabled = bool(acc.get("enabled", True))
+            safe_name = self._safe_display_name(acc_name, max_len=16 if not is_enabled else 22)
             summary = self.account_summaries.get(acc_name, {})
 
             points = summary.get("final_points")
@@ -680,6 +688,10 @@ class TelegramHub:
                 p_diff = int(summary.get("points_diff") or 0)
                 diff_tail = f" (+{p_diff:,})" if p_diff > 0 else (f" ({p_diff:,})" if p_diff < 0 else "")
                 points_str = f"{points:,} AGE{diff_tail}"
+                if len(points_str) > 21 and p_diff != 0:
+                    c_diff = format_compact_number(abs(p_diff))
+                    sign = "+" if p_diff > 0 else "-"
+                    points_str = f"{points:,} AGE ({sign}{c_diff})"
             else:
                 points_str = "Waiting..."
 
@@ -687,20 +699,26 @@ class TelegramHub:
             if has_synced:
                 day = summary.get("streak_day", 1)
                 real_streak = summary.get("streak")
-                day_part = f"Day {day}/7 ✅" if summary.get("daily_claimed") else f"Day {day}/7 · Ready"
+                day_part = f"Day {day}/7 ✅" if summary.get("daily_claimed") else f"Day {day}/7 ⏳"
                 if isinstance(real_streak, int) and not isinstance(real_streak, bool) and real_streak >= 0:
                     streak_str = f"{real_streak}d ({day_part})"
                 else:
                     streak_str = day_part
                 vault_str = self._format_vault_status(summary, short=False)
                 h_tot = int(summary.get("hunt_total") if summary.get("hunt_total") is not None else 10)
-                codes_str = f"{summary.get('hunt_found', 0)}/{h_tot} Redeemed" if h_tot > 0 else "Event Ended"
+                h_found = int(summary.get("hunt_found") or 0)
                 c_tot = int(summary.get("chests_total") or 0)
                 if c_tot > 0:
                     c_open = int(summary.get("chests_open_count") or 0)
-                    c_badge = "✅" if c_open >= c_tot else "Ready"
-                    chests_part = f"🎁 {c_open}/{c_tot} Chests {c_badge}"
-                    codes_str = f"{codes_str} · {chests_part}" if h_tot > 0 else chests_part
+                    c_badge = "✅" if c_open >= c_tot else "⏳"
+                    if h_tot > 0:
+                        codes_str = f"{h_found}/{h_tot} · 🎁 {c_open}/{c_tot} {c_badge}"
+                    else:
+                        codes_str = f"🎁 {c_open}/{c_tot} Chests {c_badge}"
+                elif h_tot > 0:
+                    codes_str = f"{h_found}/{h_tot} Done" if h_found >= h_tot else f"{h_found}/{h_tot}"
+                else:
+                    codes_str = "Event Ended"
                 spins_str = f"{summary.get('spins', 0)} done"
                 boss_str = html.escape(str(summary.get("boss_status", "Standby")))
             else:
@@ -720,22 +738,22 @@ class TelegramHub:
             age_secs = init_data_age_seconds(acc.get("init_data", ""))
             if age_secs is None:
                 if telethon_revoked:
-                    auth_str = "🔴 Telethon Revoked"
+                    auth_str = "🔴 TG Revoked"
                 elif has_telethon:
-                    auth_str = "🔴 No initData (Auto Ready)"
+                    auth_str = "🟡 Auto (next run)"
                 else:
                     auth_str = "🔴 No initData"
             else:
                 rem_hours = max(0.0, 24.0 - (age_secs / 3600.0))
                 if rem_hours <= 0.0:
                     if telethon_revoked:
-                        auth_str = "🔴 Telethon Revoked"
+                        auth_str = "🔴 TG Revoked"
                     elif has_telethon:
-                        auth_str = "🟡 Auto-Refresh on next run"
+                        auth_str = "🟡 Auto (next run)"
                     else:
-                        auth_str = "🔴 Expired (re-link)"
+                        auth_str = "🔴 Expired"
                 elif telethon_revoked:
-                    auth_str = f"🟡 Manual ({rem_hours:.1f}h · Telethon Revoked)"
+                    auth_str = f"🔴 Revoked ({rem_hours:.1f}h)"
                 elif has_telethon:
                     auth_str = f"🟢 Auto ({rem_hours:.1f}h)"
                 else:
@@ -758,17 +776,23 @@ class TelegramHub:
                     pending_referrals=pending_cnt,
                     short=False,
                 )
-                elig_compact = elig_raw.replace("⏳ Needs: ", "⏳ ").replace(" friend", " ref")
+                elig_compact = (
+                    elig_raw.replace("⏳ Needs: ", "⏳ ")
+                    .replace(" waiting", "w")
+                    .replace(" pending", "p")
+                    .replace(" friend", " ref")
+                    .replace(" wallet", " wal")
+                )
             else:
                 elig_compact = "Not checked"
 
-            disabled_tag = " · <i>Disabled</i>" if not acc.get("enabled", True) else ""
+            disabled_tag = " · <i>Off</i>" if not is_enabled else ""
             idx_prefix = f"<code>{idx + 1}/{total_accs}</code> · " if total_accs > 1 else ""
             lines.append(f"👤 {idx_prefix}<b>{safe_name}</b>{disabled_tag}")
 
             raw_gram = summary.get("gram")
             if isinstance(raw_gram, (int, float)) and not isinstance(raw_gram, bool):
-                gram_str = f"{format_gram(raw_gram)} GRAM"
+                gram_str = format_gram(raw_gram)
             else:
                 gram_str = "Waiting..."
 
@@ -778,23 +802,25 @@ class TelegramHub:
             else:
                 league_str = "—" if has_synced else "Not synced"
 
+            alloc_snap = normalize_allocation_snapshot(summary.get("alloc"))
+            alloc_str = format_allocation_summary(alloc_snap)
+
             card_rows = [
                 f"💰 <b>Balance:</b> <code>{points_str}</code>",
             ]
-            alloc_snap = normalize_alloc_snapshot(summary.get("alloc"))
-            if alloc_snap:
-                alloc_text = format_alloc_summary(alloc_snap)
-                if alloc_snap["in_snap"] and alloc_snap["base"] and alloc_snap["real"] and alloc_snap["ready"]:
-                    card_rows.append(f"🎁 <b>$\u200bAGE:</b> <code>{html.escape(alloc_text)}</code>")
-                else:
-                    card_rows.append(f"🎁 <b>$\u200bAGE:</b> {html.escape(alloc_text)}")
+            if alloc_str:
+                card_rows.append(f"🎁 <b>$\u200bAGE:</b> <code>{html.escape(alloc_str)}</code>")
+                if alloc_snap and alloc_snap["in"] and alloc_snap["after"] > 0:
+                    after_v = alloc_snap["after"]
+                    after_txt = format_compact_number(after_v) if after_v >= 100_000 else f"{after_v:,}"
+                    card_rows.append(f"⚡ <b>Post-Snap:</b> <code>+{after_txt} pts</code>")
             card_rows.extend(
                 [
                     f"🪙 <b>GRAM:</b> <code>{gram_str}</code>",
                     f"🏆 <b>League:</b> {league_str}",
                     f"🔐 <b>Session:</b> {auth_str}",
                     f"💎 <b>Wallet:</b> <code>{html.escape(wallet_str)}</code>",
-                    f"🎯 <b>Eligible:</b> {html.escape(elig_compact)}",
+                    f"🎯 <b>Elig:</b> {html.escape(elig_compact)}",
                     f"📅 <b>Streak:</b> {streak_str}",
                     f"🏦 <b>Vault:</b> {vault_str}",
                     f"🎰 <b>Spins:</b> {spins_str}",
@@ -806,7 +832,9 @@ class TelegramHub:
                 card_rows.append(f"⏳ <b>Hunt:</b> {codes_str}")
                 card_rows.append(f"⚔️ <b>Boss:</b> {boss_str}")
             if summary.get("last_error"):
-                card_rows.append(f"⚠️ <b>Error:</b> <code>{html.escape(summary['last_error'])}</code>")
+                err_txt = str(summary["last_error"]).strip()
+                err_short = (err_txt[:21].rstrip() + "…") if len(err_txt) > 22 else err_txt
+                card_rows.append(f"⚠️ <b>Error:</b> <code>{html.escape(err_short)}</code>")
             card_rows.append(f"🌐 <b>Proxy:</b> {proxy_str}")
 
             lines.append("<blockquote>" + "\n".join(card_rows) + "</blockquote>\n")
@@ -869,7 +897,11 @@ class TelegramHub:
                 pts_i = s_i["final_points"]
                 d_i = int(s_i.get("points_diff") or 0)
                 d_txt = f" (+{d_i:,})" if d_i > 0 else (f" ({d_i:,})" if d_i < 0 else "")
-                v_short = self._format_vault_status(s_i, short=True)
+                a_i = normalize_allocation_snapshot(s_i.get("alloc"))
+                if a_i and a_i["in"] and a_i["real"] and a_i["base"] and a_i["ready"]:
+                    mid_badge = f"🎁 {format_compact_number(a_i['tokens'])}"
+                else:
+                    mid_badge = self._format_vault_status(s_i, short=True)
                 e_short = format_eligibility_summary(
                     s_i.get("eligibility") or acc_i.get("eligibility"),
                     short=True,
@@ -877,7 +909,8 @@ class TelegramHub:
                 e_part = f" · {e_short}" if e_short else ""
                 err_flag = " · ⚠️" if s_i.get("last_error") else ""
                 overview_rows.append(
-                    f"{marker} <b>{i + 1}. {short_i}</b> — <code>{pts_i:,}</code>{d_txt} · {v_short}{e_part}{err_flag}"
+                    f"{marker} <b>{i + 1}. {short_i}</b>\n"
+                    f"   <code>{pts_i:,}</code>{d_txt} · {mid_badge}{e_part}{err_flag}"
                 )
             elif s_i.get("last_error"):
                 overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — ⚠️ <i>Auth/Cycle error</i>")
