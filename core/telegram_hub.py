@@ -42,6 +42,7 @@ from core.utils import (
     extract_init_data_from_url,
     extract_proxy_host_and_subnet,
     extract_tg_user_id,
+    format_alloc_summary,
     format_duration_short,
     format_eligibility_summary,
     format_gram,
@@ -50,6 +51,7 @@ from core.utils import (
     get_referrer_candidates,
     has_distinct_proxy_available,
     init_data_age_seconds,
+    inspect_alloc_state,
     inspect_claim_timers,
     inspect_daily_state,
     inspect_league_state,
@@ -57,6 +59,7 @@ from core.utils import (
     is_in_cooldown,
     load_mtproto_proxy_pool,
     load_proxy_pool,
+    normalize_alloc_snapshot,
     normalize_eligibility_snapshot,
     normalize_league_snapshot,
     normalize_phone,
@@ -78,6 +81,7 @@ _SUMMARY_PERSIST_KEYS = (
     "points_diff",
     "gram",
     "league",
+    "alloc",
     "daily_claimed",
     "streak_day",
     "streak",
@@ -240,6 +244,8 @@ class TelegramHub:
             )
             league_now = normalize_league_snapshot(st.get("league"))
             league_val = league_now if league_now is not None else normalize_league_snapshot(prev.get("league"))
+            alloc_now = normalize_alloc_snapshot(st.get("alloc"))
+            alloc_val = alloc_now if alloc_now is not None else normalize_alloc_snapshot(prev.get("alloc"))
 
             if is_quick:
                 new_diff = int(st.get("points_diff") or 0)
@@ -252,6 +258,7 @@ class TelegramHub:
                         "points_diff": new_diff if new_diff != 0 else int(prev.get("points_diff") or 0),
                         "gram": gram_val,
                         "league": league_val,
+                        "alloc": alloc_val,
                         "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
                         "streak_day": st.get("streak_day") or prev.get("streak_day") or 1,
                         "streak": streak_val,
@@ -306,6 +313,7 @@ class TelegramHub:
                     "points_diff": int(st.get("points_diff") or 0),
                     "gram": gram_val,
                     "league": league_val,
+                    "alloc": alloc_val,
                     "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
                     "streak_day": st.get("streak_day") or 1,
                     "streak": streak_val,
@@ -382,6 +390,7 @@ class TelegramHub:
                     "wallet": u.get("wallet"),
                     "gram": parse_gram_balance(sess),
                     "league": inspect_league_state(sess),
+                    "alloc": inspect_alloc_state(sess),
                     "invite_url": parsed_inv["url"] if parsed_inv else None,
                     "friends_count": int(friends_obj.get("count") or 0),
                     "friends_waiting": int(friends_obj.get("waiting") or 0),
@@ -582,6 +591,7 @@ class TelegramHub:
         synced_points: List[int] = []
         synced_diffs: List[int] = []
         synced_grams: List[float] = []
+        synced_alloc_tokens: List[int] = []
         eligible_count = 0
         for i, acc in enumerate(accounts):
             acc_name = acc.get("name", f"Account #{i + 1}")
@@ -592,6 +602,9 @@ class TelegramHub:
             raw_g = s.get("gram")
             if isinstance(raw_g, (int, float)) and not isinstance(raw_g, bool):
                 synced_grams.append(max(0.0, float(raw_g)))
+            alloc_snap = normalize_alloc_snapshot(s.get("alloc"))
+            if alloc_snap and alloc_snap["in_snap"] and alloc_snap["base"] and alloc_snap["real"] and alloc_snap["ready"]:
+                synced_alloc_tokens.append(alloc_snap["tokens"])
             elig_snap = normalize_eligibility_snapshot(s.get("eligibility") or acc.get("eligibility"))
             if elig_snap and elig_snap.get("eligible"):
                 eligible_count += 1
@@ -602,6 +615,8 @@ class TelegramHub:
             tot_diff = sum(synced_diffs)
             diff_str = f" (+{tot_diff:,})" if tot_diff > 0 else (f" ({tot_diff:,})" if tot_diff < 0 else "")
             header_rows.append(f"💰 <b>Total:</b> <code>{tot_age:,} AGE{diff_str}</code>")
+        if synced_alloc_tokens:
+            header_rows.append(f"🎁 <b>Total $\u200bAGE:</b> <code>{sum(synced_alloc_tokens):,}</code>")
         if synced_grams:
             header_rows.append(f"🪙 <b>Total GRAM:</b> <code>{format_gram(sum(synced_grams))} GRAM</code>")
 
@@ -765,15 +780,26 @@ class TelegramHub:
 
             card_rows = [
                 f"💰 <b>Balance:</b> <code>{points_str}</code>",
-                f"🪙 <b>GRAM:</b> <code>{gram_str}</code>",
-                f"🏆 <b>League:</b> {league_str}",
-                f"🔐 <b>Session:</b> {auth_str}",
-                f"💎 <b>Wallet:</b> <code>{html.escape(wallet_str)}</code>",
-                f"🎯 <b>Eligible:</b> {html.escape(elig_compact)}",
-                f"📅 <b>Streak:</b> {streak_str}",
-                f"🏦 <b>Vault:</b> {vault_str}",
-                f"🎰 <b>Spins:</b> {spins_str}",
             ]
+            alloc_snap = normalize_alloc_snapshot(summary.get("alloc"))
+            if alloc_snap:
+                alloc_text = format_alloc_summary(alloc_snap)
+                if alloc_snap["in_snap"] and alloc_snap["base"] and alloc_snap["real"] and alloc_snap["ready"]:
+                    card_rows.append(f"🎁 <b>$\u200bAGE:</b> <code>{html.escape(alloc_text)}</code>")
+                else:
+                    card_rows.append(f"🎁 <b>$\u200bAGE:</b> {html.escape(alloc_text)}")
+            card_rows.extend(
+                [
+                    f"🪙 <b>GRAM:</b> <code>{gram_str}</code>",
+                    f"🏆 <b>League:</b> {league_str}",
+                    f"🔐 <b>Session:</b> {auth_str}",
+                    f"💎 <b>Wallet:</b> <code>{html.escape(wallet_str)}</code>",
+                    f"🎯 <b>Eligible:</b> {html.escape(elig_compact)}",
+                    f"📅 <b>Streak:</b> {streak_str}",
+                    f"🏦 <b>Vault:</b> {vault_str}",
+                    f"🎰 <b>Spins:</b> {spins_str}",
+                ]
+            )
             if has_synced and h_tot == 0 and c_tot == 0 and boss_str == "Event Ended":
                 card_rows.append("⚔️ <b>Events:</b> Event Ended")
             else:
