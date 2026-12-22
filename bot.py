@@ -24,12 +24,14 @@ from core.utils import (
     extract_tg_user_id,
     format_duration_short,
     format_eligibility_summary,
+    format_safety_summary,
     get_cooldown_entry,
     init_data_age_seconds,
     inspect_allocation_state,
     inspect_claim_timers,
     inspect_daily_state,
     inspect_league_state,
+    inspect_safety_state,
     inspect_vault_state,
     is_in_cooldown,
     mark_proxy_bad,
@@ -98,6 +100,9 @@ class AccountWorker:
         self.tower_stake = self.settings.get("tower_stake", 1000)
         self.tower_target_floor = self.settings.get("tower_target_floor", 1)
         self.tower_mode = self.settings.get("tower_mode", "normal")
+        self.auto_clock = self.settings.get("auto_clock", False)
+        self._clock_daily_loss: Dict[str, int] = {}
+        self._clock_lead_ms = float(self.settings.get("clock_lead_ms", 0) or 0)
 
         normalized_proxy = normalize_proxy_url(account_config.get("proxy"))
         platform = account_config.get("platform", "tdesktop")
@@ -356,6 +361,57 @@ class AccountWorker:
                 self._acct_key,
                 "auth_alert",
                 12 * 3600,
+                meta={"fp": alert_fp},
+                cooldown_file=self.cooldown_file,
+            )
+
+    async def _notify_safety_issue(self, safety: Optional[Dict[str, Any]]) -> None:
+        """
+        Read-only watcher for My Age anti-script flags (`S.scriptWarn` / `S.gamesOff`).
+        Logs immediately and sends a deduplicated Telegram push alert (24h cooldown per
+        unique flag state) without ever calling `/api/warn`.
+        """
+        if not safety:
+            existing = get_cooldown_entry(self._acct_key, "safety_alert", cooldown_file=self.cooldown_file)
+            if existing is not None:
+                set_cooldown(self._acct_key, "safety_alert", 0, cooldown_file=self.cooldown_file)
+            return
+
+        summary_txt = format_safety_summary(safety) or "Flagged"
+        log.error(f"[{self.name}] 🚨 MY AGE SAFETY ALERT: {summary_txt} (games automation blocked)")
+
+        if not (self.notifier and self.notifier.enabled):
+            return
+
+        alert_fp = f"{int(bool(safety.get('script_warn')))}:{safety.get('warn_taken')}:{int(bool(safety.get('games_off')))}"
+        entry = get_cooldown_entry(self._acct_key, "safety_alert", cooldown_file=self.cooldown_file)
+        if (
+            isinstance(entry, dict)
+            and entry.get("fp") == alert_fp
+            and is_in_cooldown(self._acct_key, "safety_alert", cooldown_file=self.cooldown_file)
+        ):
+            return
+
+        safe_name = html.escape(str(self.name))
+        msg_lines = [f"🚨 <b>MY AGE SAFETY ALERT — {safe_name}</b>"]
+        if safety.get("script_warn"):
+            msg_lines.append("• <b>Last Script Warning (<code>S.scriptWarn</code>)</b> detected on /session")
+            taken = safety.get("warn_taken")
+            if isinstance(taken, int) and taken > 0:
+                msg_lines.append(f"• Removed from allocation: <code>-{taken:,} $\u200bAGE</code>")
+            msg_lines.append("• <i>Next violation risks banning this account &amp; entire referral network!</i>")
+        if safety.get("games_off"):
+            msg_lines.append("• <b>Games Shadow-Ban (<code>S.gamesOff</code>)</b>: Games tab silently disabled.")
+        msg_lines.append(
+            "\n🛡️ <i>Games automation (Tower/Clock) is blocked for this account. "
+            "Keep all game bots OFF and open the app manually if you need to review the notice.</i>"
+        )
+        sent = await self.notifier.send_message("\n".join(msg_lines))
+        if sent:
+            set_cooldown(
+                self._acct_key,
+                "safety_alert",
+                24 * 3600,
                 meta={"fp": alert_fp},
                 cooldown_file=self.cooldown_file,
             )
@@ -1293,6 +1349,7 @@ class AccountWorker:
         hunt_raw = session_resp.get("hunt")
         hunt_state = as_dict(hunt_raw)
         v_state = inspect_vault_state(session_resp)
+        safety_state = inspect_safety_state(session_resp)
         ref_sync = self._sync_referral_from_session(session_resp)
         stats = {
             "initial_points": initial_points,
@@ -1322,12 +1379,14 @@ class AccountWorker:
             "gram": parse_gram_balance(session_resp),
             "league": inspect_league_state(session_resp),
             "alloc": inspect_allocation_state(session_resp),
+            "safety": safety_state,
             "invite_url": ref_sync.get("invite_url"),
             "friends_count": ref_sync.get("friends_count", 0),
             "friends_waiting": ref_sync.get("friends_waiting", 0),
             "eligibility": normalize_eligibility_snapshot(self.config.get("eligibility")),
             "last_run_ts": None,
         }
+        await self._notify_safety_issue(safety_state)
 
         # 1. Welcome Bonus Check (one-time onboarding)
         welcome_claimed = False
@@ -1375,53 +1434,85 @@ class AccountWorker:
             if step_idx < len(routine_steps) - 1 and step_max > 0:
                 await asyncio.sleep(random.uniform(step_min, step_max))
 
-        # 3. Time Tower Game (Optional)
+        # 3. Time Tower Game (Optional — blocked automatically if safety flag active)
+        ran_tower = False
         if self.auto_tower:
-            try:
-                tw = as_dict(await self.api.get_tower())
-                pause = as_dict(tw.get("pause"))
-                if (pause.get("leftMs") or 0) > 0:
-                    log.info(f"[{self.name}] 🏰 Time Tower in cooldown ({(pause.get('leftMs') or 0)/1000:.0f}s left). Skipping.")
-                else:
-                    run = tw.get("run") if isinstance(tw.get("run"), dict) else None
-                    if not run:
-                        if initial_points < self.tower_stake:
-                            log.info(f"[{self.name}] 🏰 Skipping Time Tower: balance ({initial_points:,} AGE) below stake ({self.tower_stake:,} AGE).")
-                        else:
-                            log.info(f"[{self.name}] 🏰 Starting Time Tower (Stake: {self.tower_stake:,} AGE, Mode: {self.tower_mode})...")
-                            start_res = as_dict(await self.api.start_tower(mode=self.tower_mode, stake=self.tower_stake))
-                            run = start_res.get("run") if isinstance(start_res.get("run"), dict) else None
+            if safety_state:
+                log.warning(f"[{self.name}] 🛡️ Skipping Time Tower because account safety flag is active.")
+            else:
+                ran_tower = True
+                try:
+                    tw = as_dict(await self.api.get_tower())
+                    pause = as_dict(tw.get("pause"))
+                    if (pause.get("leftMs") or 0) > 0:
+                        log.info(f"[{self.name}] 🏰 Time Tower in cooldown ({(pause.get('leftMs') or 0)/1000:.0f}s left). Skipping.")
+                    else:
+                        run = tw.get("run") if isinstance(tw.get("run"), dict) else None
+                        if not run:
+                            if initial_points < self.tower_stake:
+                                log.info(f"[{self.name}] 🏰 Skipping Time Tower: balance ({initial_points:,} AGE) below stake ({self.tower_stake:,} AGE).")
+                            else:
+                                log.info(f"[{self.name}] 🏰 Starting Time Tower (Stake: {self.tower_stake:,} AGE, Mode: {self.tower_mode})...")
+                                start_res = as_dict(await self.api.start_tower(mode=self.tower_mode, stake=self.tower_stake))
+                                run = start_res.get("run") if isinstance(start_res.get("run"), dict) else None
 
-                    max_steps = 25
-                    steps = 0
-                    while run and run.get("status") == "open" and steps < max_steps:
-                        steps += 1
-                        current_floor = run.get("floor") or 0
-                        if current_floor >= self.tower_target_floor:
-                            log.info(f"[{self.name}] 💰 Target floor {current_floor} reached! Cashing out winnings...")
-                            cash_res = as_dict(await self.api.cash_tower(run.get("id")))
-                            payout = int(as_dict(cash_res.get("run")).get("payout") or 0)
-                            log.info(f"[{self.name}] ✅ Tower climb cashed out! Payout: {payout:,} AGE")
-                            break
+                        max_steps = 25
+                        steps = 0
+                        while run and run.get("status") == "open" and steps < max_steps:
+                            steps += 1
+                            current_floor = run.get("floor") or 0
+                            if current_floor >= self.tower_target_floor:
+                                log.info(f"[{self.name}] 💰 Target floor {current_floor} reached! Cashing out winnings...")
+                                cash_res = as_dict(await self.api.cash_tower(run.get("id")))
+                                payout = int(as_dict(cash_res.get("run")).get("payout") or 0)
+                                log.info(f"[{self.name}] ✅ Tower climb cashed out! Payout: {payout:,} AGE")
+                                break
 
-                        max_slot = 1 if self.tower_mode == "risky" else 2
-                        chosen_slot = random.randint(0, max_slot)
-                        log.info(f"[{self.name}] Climbing floor {current_floor + 1}: picking glass {chosen_slot}...")
-                        await asyncio.sleep(random.uniform(1.5, 3.0))
-                        pick_res = as_dict(await self.api.pick_tower(run.get("id"), current_floor, chosen_slot))
-                        run = pick_res.get("run") if isinstance(pick_res.get("run"), dict) else None
+                            max_slot = 1 if self.tower_mode == "risky" else 2
+                            chosen_slot = random.randint(0, max_slot)
+                            log.info(f"[{self.name}] Climbing floor {current_floor + 1}: picking glass {chosen_slot}...")
+                            await asyncio.sleep(random.uniform(1.5, 3.0))
+                            pick_res = as_dict(await self.api.pick_tower(run.get("id"), current_floor, chosen_slot))
+                            run = pick_res.get("run") if isinstance(pick_res.get("run"), dict) else None
 
-                        if run and run.get("status") == "lost":
-                            log.warning(f"[{self.name}] ❌ Glass cracked on floor {current_floor + 1}. Stake burned (-{self.tower_stake:,} AGE).")
-                            break
-                        elif run and run.get("status") == "top":
-                            log.info(f"[{self.name}] 🏆 Reached top of the tower! Payout: {(run.get('payout') or 0):,} AGE")
-                            break
-            except MyAgeAPIError as e:
-                log.warning(f"[{self.name}] Time Tower error: {e}")
+                            if run and run.get("status") == "lost":
+                                log.warning(f"[{self.name}] ❌ Glass cracked on floor {current_floor + 1}. Stake burned (-{self.tower_stake:,} AGE).")
+                                break
+                            elif run and run.get("status") == "top":
+                                log.info(f"[{self.name}] 🏆 Reached top of the tower! Payout: {(run.get('payout') or 0):,} AGE")
+                                break
+                except MyAgeAPIError as e:
+                    log.warning(f"[{self.name}] Time Tower error: {e}")
+
+        # 4. Stop the Clock (Optional — blocked automatically if safety flag active)
+        ran_clock = False
+        if self.auto_clock:
+            if safety_state:
+                log.warning(f"[{self.name}] 🛡️ Skipping Stop the Clock because account safety flag is active.")
+            else:
+                ran_clock = True
+                try:
+                    from core.clock_player import ClockPlayer, config_from_settings
+
+                    ccfg = config_from_settings(self.settings)
+                    ccfg.lead_ms = self._clock_lead_ms
+                    player = ClockPlayer(self.api, self.name, ccfg, daily_loss=self._clock_daily_loss)
+                    cs = await player.play()
+                    self._clock_lead_ms = cs.lead_ms
+                    if cs.games or cs.skipped:
+                        log.info(
+                            f"[{self.name}] 🕒 Stop the Clock: {cs.games} game(s), {cs.wins} won, "
+                            f"{cs.misses} missed, +{cs.age_won:,} $AGE, -{cs.points_burned:,} pts"
+                            + (f" · {cs.skipped}" if cs.skipped else "")
+                        )
+                    stats["clock_games"] = cs.games
+                except MyAgeAPIError as e:
+                    log.warning(f"[{self.name}] Stop the Clock error: {e}")
+                except Exception as e:  # never let a mini-game break the routine cycle
+                    log.warning(f"[{self.name}] Stop the Clock failed: {e}")
 
         # Final state refresh only when an action changed state (avoids redundant /session calls)
-        had_activity = self.auto_tower or stats.get("wallet_connected") or any(
+        had_activity = ran_tower or ran_clock or stats.get("wallet_connected") or any(
             stats[k] > 0
             for k in (
                 "daily_reward",
@@ -1453,12 +1544,6 @@ class AccountWorker:
                             stats["streak"] = d_final["streak"]
                     if ref_sync2.get("friends_changed"):
                         ref_sync["friends_changed"] = True
-                    if isinstance(final_session.get("daily"), dict):
-                        d_final = inspect_daily_state(final_session)
-                        stats["daily_claimed"] = d_final["claimed"] or stats["daily_claimed"]
-                        stats["streak_day"] = d_final["day"]
-                        if d_final["streak"] is not None:
-                            stats["streak"] = d_final["streak"]
                     gram_final = parse_gram_balance(final_session)
                     if gram_final is not None:
                         stats["gram"] = gram_final
@@ -1468,6 +1553,10 @@ class AccountWorker:
                     alloc_final = inspect_allocation_state(final_session)
                     if alloc_final is not None:
                         stats["alloc"] = alloc_final
+                    safety_final = inspect_safety_state(final_session)
+                    stats["safety"] = safety_final
+                    if safety_final != safety_state:
+                        await self._notify_safety_issue(safety_final)
                 final_user = as_dict(final_session.get("user"))
                 pts = final_user.get("points")
                 if isinstance(pts, (int, float)):
@@ -1544,6 +1633,7 @@ class AccountWorker:
         spin_state = as_dict(session_resp.get("spin"))
         mystery_state = as_dict(session_resp.get("mystery"))
         v_state = inspect_vault_state(session_resp)
+        safety_state = inspect_safety_state(session_resp)
         ref_sync = self._sync_referral_from_session(session_resp)
 
         stats: Dict[str, Any] = {
@@ -1564,12 +1654,14 @@ class AccountWorker:
             "gram": parse_gram_balance(session_resp),
             "league": inspect_league_state(session_resp),
             "alloc": inspect_allocation_state(session_resp),
+            "safety": safety_state,
             "invite_url": ref_sync.get("invite_url"),
             "friends_count": ref_sync.get("friends_count", 0),
             "friends_waiting": ref_sync.get("friends_waiting", 0),
             "eligibility": normalize_eligibility_snapshot(self.config.get("eligibility")),
             "last_run_ts": None,
         }
+        await self._notify_safety_issue(safety_state)
 
         quick_steps = []
         if self.auto_vault and v_state["ready"]:
@@ -1618,6 +1710,10 @@ class AccountWorker:
                     alloc_final = inspect_allocation_state(final_session)
                     if alloc_final is not None:
                         stats["alloc"] = alloc_final
+                    safety_final = inspect_safety_state(final_session)
+                    stats["safety"] = safety_final
+                    if safety_final != safety_state:
+                        await self._notify_safety_issue(safety_final)
                     final_user = as_dict(final_session.get("user"))
                     pts = final_user.get("points")
                     if isinstance(pts, (int, float)):

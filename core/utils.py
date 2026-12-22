@@ -614,6 +614,11 @@ def default_account_settings() -> Dict[str, Any]:
         "tower_stake": 1000,
         "tower_target_floor": 1,
         "tower_mode": "normal",
+        "auto_clock": False,
+        "clock_free_only": True,
+        "clock_target_round": 5,
+        "clock_max_games": 3,
+        "clock_max_daily_loss": 3000,
     }
 
 
@@ -1343,12 +1348,12 @@ def format_compact_number(val: Any) -> str:
 
 def normalize_allocation_snapshot(raw: Any) -> Optional[Dict[str, Any]]:
     """
-    Normalizes My Age `S.alloc` (Dec 17 snapshot allocation & post-snapshot pool)
-    into a clean, JSON-safe snapshot dict.
+    Normalizes My Age `S.alloc` (Dec 17 snapshot allocation, Games `$AGE` winnings,
+    and post-snapshot pool) into a clean, JSON-safe snapshot dict.
     """
     if not isinstance(raw, dict):
         return None
-    if not any(k in raw for k in ("in", "tokens", "after", "points", "ready")):
+    if not any(k in raw for k in ("in", "tokens", "after", "points", "ready", "won")):
         return None
 
     in_snap = bool(raw.get("in"))
@@ -1357,6 +1362,7 @@ def normalize_allocation_snapshot(raw: Any) -> Optional[Dict[str, Any]]:
     ready = bool(raw.get("ready"))
     wallet_ok = bool(raw.get("wallet"))
     tokens = max(0, _parse_int_field(raw.get("tokens")) or 0)
+    won = max(0, _parse_int_field(raw.get("won")) or 0)
     points = max(0, _parse_int_field(raw.get("points")) or 0)
     counted = max(0, _parse_int_field(raw.get("counted")) or 0)
     after = max(0, _parse_int_field(raw.get("after")) or 0)
@@ -1373,6 +1379,7 @@ def normalize_allocation_snapshot(raw: Any) -> Optional[Dict[str, Any]]:
         "ready": ready,
         "wallet": wallet_ok,
         "tokens": tokens,
+        "won": won,
         "points": points,
         "counted": counted,
         "after": after,
@@ -1381,6 +1388,18 @@ def normalize_allocation_snapshot(raw: Any) -> Optional[Dict[str, Any]]:
         "pass_pct": max(0, pass_pct),
         "cleaning": cleaning,
     }
+
+
+def allocation_total_tokens(alloc: Any) -> int:
+    """
+    Returns total credited `$AGE` tokens (Dec 17 snapshot + Games fund winnings)
+    matching My Age's frontend logic (`snap + a.won` when `a.real` is true).
+    """
+    snap = normalize_allocation_snapshot(alloc)
+    if not snap or not snap["real"]:
+        return 0
+    snap_tokens = snap["tokens"] if (snap["in"] and snap["base"] and snap["ready"]) else 0
+    return snap_tokens + snap["won"]
 
 
 def inspect_allocation_state(session_resp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1420,6 +1439,92 @@ def format_allocation_summary(alloc: Any) -> Optional[str]:
             return res
     suffix = " ⏳" if snap.get("cleaning") else ""
     return f"{tok_txt}{suffix}"
+
+
+def normalize_safety_snapshot(raw: Any) -> Optional[Dict[str, Any]]:
+    """
+    Normalizes My Age anti-script safety flags (`S.scriptWarn` / `S.gamesOff`) into
+    a clean JSON-safe dict, or returns None when the account is completely clean.
+    """
+    if not isinstance(raw, dict):
+        return None
+    script_warn = bool(raw.get("script_warn") or raw.get("scriptWarn"))
+    games_off = bool(raw.get("games_off") or raw.get("gamesOff"))
+    if not script_warn and not games_off:
+        return None
+
+    warn_taken: Optional[int] = None
+    if "warn_taken" in raw:
+        parsed_taken = _parse_int_field(raw.get("warn_taken"))
+        if parsed_taken is not None:
+            warn_taken = max(0, parsed_taken)
+    elif isinstance(raw.get("scriptWarn"), dict):
+        parsed_taken = _parse_int_field(raw["scriptWarn"].get("taken"))
+        if parsed_taken is not None:
+            warn_taken = max(0, parsed_taken)
+
+    return {
+        "script_warn": script_warn,
+        "warn_taken": warn_taken,
+        "games_off": games_off,
+    }
+
+
+def inspect_safety_state(session_resp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Read-only extractor for My Age anti-script flags (`S.scriptWarn` and `S.gamesOff`)
+    directly from `/api/session` (zero extra network requests).
+    Returns None when clean.
+    """
+    sess = as_dict(session_resp)
+    raw_warn = sess.get("scriptWarn")
+    script_warn = bool(raw_warn)
+    games_off = bool(sess.get("gamesOff"))
+    if not script_warn and not games_off:
+        return None
+    warn_taken = _parse_int_field(raw_warn.get("taken")) if isinstance(raw_warn, dict) else None
+    if warn_taken is not None:
+        warn_taken = max(0, warn_taken)
+    return {
+        "script_warn": script_warn,
+        "warn_taken": warn_taken,
+        "games_off": games_off,
+    }
+
+
+def format_safety_summary(safety: Any, short: bool = False) -> Optional[str]:
+    """
+    Formats My Age safety flags concisely so Telegram Hub cards never wrap on mobile.
+    Returns None when account is clean.
+    """
+    snap = normalize_safety_snapshot(safety)
+    if not snap:
+        return None
+
+    if short:
+        return "🚨WARN" if snap["script_warn"] else "🚫Games"
+
+    taken = snap.get("warn_taken")
+    has_taken = isinstance(taken, int) and taken > 0
+    if snap["script_warn"] and snap["games_off"]:
+        if has_taken:
+            t_txt = format_compact_number(taken) if taken >= 10_000 else f"{taken:,}"
+            cand = f"Warn -{t_txt} · GamesOff"
+            if len(cand) <= 22:
+                return cand
+            return f"Warn -{format_compact_number(taken)} · Off"
+        return "Script Warn · GamesOff"
+
+    if snap["script_warn"]:
+        if has_taken:
+            t_txt = format_compact_number(taken) if taken >= 10_000 else f"{taken:,}"
+            cand = f"Script (-{t_txt} $\u200bAGE)"
+            if len(cand.replace("\u200b", "")) <= 22:
+                return cand
+            return f"Script (-{format_compact_number(taken)} $\u200bAGE)"
+        return "Script Warning!"
+
+    return "Games Shadow-Banned"
 
 
 PENDING_REFERRAL_TTL_SECONDS = 48 * 3600

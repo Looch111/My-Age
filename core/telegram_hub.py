@@ -31,6 +31,7 @@ from core.auth import (
 from core.logger import log
 from core.utils import (
     account_key_for_config,
+    allocation_total_tokens,
     append_proxies_to_pool,
     as_dict,
     atomic_write_json,
@@ -48,6 +49,7 @@ from core.utils import (
     format_eligibility_summary,
     format_gram,
     format_league_summary,
+    format_safety_summary,
     get_cooldown_entry,
     get_referrer_candidates,
     has_distinct_proxy_available,
@@ -56,6 +58,7 @@ from core.utils import (
     inspect_claim_timers,
     inspect_daily_state,
     inspect_league_state,
+    inspect_safety_state,
     inspect_vault_state,
     is_in_cooldown,
     load_mtproto_proxy_pool,
@@ -65,6 +68,7 @@ from core.utils import (
     normalize_league_snapshot,
     normalize_phone,
     normalize_proxy_url,
+    normalize_safety_snapshot,
     parse_gram_balance,
     parse_myage_invite_link,
     pick_unused_proxy,
@@ -83,6 +87,7 @@ _SUMMARY_PERSIST_KEYS = (
     "gram",
     "league",
     "alloc",
+    "safety",
     "daily_claimed",
     "streak_day",
     "streak",
@@ -247,6 +252,11 @@ class TelegramHub:
             league_val = league_now if league_now is not None else normalize_league_snapshot(prev.get("league"))
             alloc_now = normalize_allocation_snapshot(st.get("alloc"))
             alloc_val = alloc_now if alloc_now is not None else normalize_allocation_snapshot(prev.get("alloc"))
+            safety_val = (
+                normalize_safety_snapshot(st.get("safety"))
+                if "safety" in st
+                else normalize_safety_snapshot(prev.get("safety"))
+            )
 
             if is_quick:
                 new_diff = int(st.get("points_diff") or 0)
@@ -260,6 +270,7 @@ class TelegramHub:
                         "gram": gram_val,
                         "league": league_val,
                         "alloc": alloc_val,
+                        "safety": safety_val,
                         "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
                         "streak_day": st.get("streak_day") or prev.get("streak_day") or 1,
                         "streak": streak_val,
@@ -315,6 +326,7 @@ class TelegramHub:
                     "gram": gram_val,
                     "league": league_val,
                     "alloc": alloc_val,
+                    "safety": safety_val,
                     "daily_claimed": bool(st.get("daily_claimed") or (st.get("daily_reward") or 0) > 0),
                     "streak_day": st.get("streak_day") or 1,
                     "streak": streak_val,
@@ -392,6 +404,7 @@ class TelegramHub:
                     "gram": parse_gram_balance(sess),
                     "league": inspect_league_state(sess),
                     "alloc": inspect_allocation_state(sess),
+                    "safety": inspect_safety_state(sess),
                     "invite_url": parsed_inv["url"] if parsed_inv else None,
                     "friends_count": int(friends_obj.get("count") or 0),
                     "friends_waiting": int(friends_obj.get("waiting") or 0),
@@ -594,6 +607,7 @@ class TelegramHub:
         synced_grams: List[float] = []
         synced_alloc_tokens: List[int] = []
         eligible_count = 0
+        flagged_count = 0
         for i, acc in enumerate(accounts):
             acc_name = acc.get("name", f"Account #{i + 1}")
             s = self.account_summaries.get(acc_name, {})
@@ -603,14 +617,18 @@ class TelegramHub:
             raw_g = s.get("gram")
             if isinstance(raw_g, (int, float)) and not isinstance(raw_g, bool):
                 synced_grams.append(max(0.0, float(raw_g)))
-            a_snap = normalize_allocation_snapshot(s.get("alloc"))
-            if a_snap and a_snap["in"] and a_snap["real"] and a_snap["base"] and a_snap["ready"]:
-                synced_alloc_tokens.append(a_snap["tokens"])
+            a_tot = allocation_total_tokens(s.get("alloc"))
+            if a_tot > 0:
+                synced_alloc_tokens.append(a_tot)
             elig_snap = normalize_eligibility_snapshot(s.get("eligibility") or acc.get("eligibility"))
             if elig_snap and elig_snap.get("eligible"):
                 eligible_count += 1
+            if normalize_safety_snapshot(s.get("safety")):
+                flagged_count += 1
 
         header_rows = [f"<b>{status_icon}</b>"]
+        if flagged_count > 0:
+            header_rows.append(f"🚨 <b>Alerts:</b> <b>{flagged_count} flagged!</b>")
         if synced_points:
             tot_age = sum(synced_points)
             tot_diff = sum(synced_diffs)
@@ -804,12 +822,19 @@ class TelegramHub:
 
             alloc_snap = normalize_allocation_snapshot(summary.get("alloc"))
             alloc_str = format_allocation_summary(alloc_snap)
+            safety_snap = normalize_safety_snapshot(summary.get("safety"))
+            safety_str = format_safety_summary(safety_snap)
 
-            card_rows = [
-                f"💰 <b>Balance:</b> <code>{points_str}</code>",
-            ]
+            card_rows = []
+            if safety_str:
+                card_rows.append(f"🚨 <b>Alert:</b> <code>{html.escape(safety_str)}</code>")
+            card_rows.append(f"💰 <b>Balance:</b> <code>{points_str}</code>")
             if alloc_str:
                 card_rows.append(f"🎁 <b>$\u200bAGE:</b> <code>{html.escape(alloc_str)}</code>")
+                if alloc_snap and alloc_snap["real"] and alloc_snap.get("won", 0) > 0:
+                    won_v = alloc_snap["won"]
+                    won_txt = format_compact_number(won_v) if won_v >= 100_000 else f"{won_v:,}"
+                    card_rows.append(f"🎮 <b>Games Won:</b> <code>+{won_txt} $\u200bAGE</code>")
                 if alloc_snap and alloc_snap["in"] and alloc_snap["after"] > 0:
                     after_v = alloc_snap["after"]
                     after_txt = format_compact_number(after_v) if after_v >= 100_000 else f"{after_v:,}"
@@ -902,9 +927,9 @@ class TelegramHub:
                 pts_i = s_i["final_points"]
                 d_i = int(s_i.get("points_diff") or 0)
                 d_txt = f" (+{d_i:,})" if d_i > 0 else (f" ({d_i:,})" if d_i < 0 else "")
-                a_i = normalize_allocation_snapshot(s_i.get("alloc"))
-                if a_i and a_i["in"] and a_i["real"] and a_i["base"] and a_i["ready"]:
-                    mid_badge = f"🎁 {format_compact_number(a_i['tokens'])}"
+                a_tot_i = allocation_total_tokens(s_i.get("alloc"))
+                if a_tot_i > 0:
+                    mid_badge = f"🎁 {format_compact_number(a_tot_i)}"
                 else:
                     mid_badge = self._format_vault_status(s_i, short=True)
                 e_short = format_eligibility_summary(
@@ -912,10 +937,12 @@ class TelegramHub:
                     short=True,
                 )
                 e_part = f" · {e_short}" if e_short else ""
+                sf_short = format_safety_summary(s_i.get("safety"), short=True)
+                sf_part = f" · {sf_short}" if sf_short else ""
                 err_flag = " · ⚠️" if s_i.get("last_error") else ""
                 overview_rows.append(
                     f"{marker} <b>{i + 1}. {short_i}</b>\n"
-                    f"   <code>{pts_i:,}</code>{d_txt} · {mid_badge}{e_part}{err_flag}"
+                    f"   <code>{pts_i:,}</code>{d_txt} · {mid_badge}{e_part}{sf_part}{err_flag}"
                 )
             elif s_i.get("last_error"):
                 overview_rows.append(f"{marker} <b>{i + 1}. {short_i}</b> — ⚠️ <i>Auth/Cycle error</i>")
@@ -983,6 +1010,9 @@ class TelegramHub:
             [
                 {"text": f"Tower {icon(s.get('auto_tower', False))}", "callback_data": "tog:auto_tower"},
                 {"text": f"Boss {icon(s.get('auto_boss', True))}", "callback_data": "tog:auto_boss"},
+            ],
+            [
+                {"text": f"Clock {icon(s.get('auto_clock', False))}", "callback_data": "tog:auto_clock"},
             ],
             [
                 {"text": f"Wallet {icon(s.get('auto_wallet', True))}", "callback_data": "tog:auto_wallet"},
@@ -1793,7 +1823,7 @@ class TelegramHub:
             _, acc = self._get_selected_account(cfg)
             if acc:
                 settings = acc.setdefault("settings", {})
-                default_val = False if key == "auto_tower" else True
+                default_val = False if key in ("auto_tower", "auto_clock") else True
                 current_val = settings.get(key, default_val)
                 settings[key] = not current_val
                 self.save_config(cfg)
