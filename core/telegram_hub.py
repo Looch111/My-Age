@@ -72,7 +72,6 @@ from core.utils import (
     parse_gram_balance,
     parse_myage_invite_link,
     pick_unused_proxy,
-    prune_pending_referrals,
     rebalance_account_proxies,
     record_pending_referral,
     set_cooldown,
@@ -120,7 +119,7 @@ class TelegramHub:
     """
     Manages the single "living dashboard bubble" in Telegram chat (no pinning, edits in-place).
     Handles initData onboarding/refresh, proxies & pool management, per-account toggles,
-    manual runs, and live logs inside one bubble.
+    manual runs, and safety alerts inside one bubble.
     """
 
     STATE_FILE = "sessions/hub_state.json"
@@ -1012,9 +1011,6 @@ class TelegramHub:
                 {"text": f"Boss {icon(s.get('auto_boss', True))}", "callback_data": "tog:auto_boss"},
             ],
             [
-                {"text": f"Clock {icon(s.get('auto_clock', False))}", "callback_data": "tog:auto_clock"},
-            ],
-            [
                 {"text": f"Wallet {icon(s.get('auto_wallet', True))}", "callback_data": "tog:auto_wallet"},
                 {"text": f"Join TG {icon(s.get('auto_join_channels', True))}", "callback_data": "tog:auto_join_channels"},
             ],
@@ -1823,7 +1819,7 @@ class TelegramHub:
             _, acc = self._get_selected_account(cfg)
             if acc:
                 settings = acc.setdefault("settings", {})
-                default_val = False if key in ("auto_tower", "auto_clock") else True
+                default_val = False if key == "auto_tower" else True
                 current_val = settings.get(key, default_val)
                 settings[key] = not current_val
                 self.save_config(cfg)

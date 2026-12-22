@@ -614,11 +614,6 @@ def default_account_settings() -> Dict[str, Any]:
         "tower_stake": 1000,
         "tower_target_floor": 1,
         "tower_mode": "normal",
-        "auto_clock": False,
-        "clock_free_only": True,
-        "clock_target_round": 5,
-        "clock_max_games": 3,
-        "clock_max_daily_loss": 3000,
     }
 
 

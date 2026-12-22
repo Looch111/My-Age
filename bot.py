@@ -100,9 +100,6 @@ class AccountWorker:
         self.tower_stake = self.settings.get("tower_stake", 1000)
         self.tower_target_floor = self.settings.get("tower_target_floor", 1)
         self.tower_mode = self.settings.get("tower_mode", "normal")
-        self.auto_clock = self.settings.get("auto_clock", False)
-        self._clock_daily_loss: Dict[str, int] = {}
-        self._clock_lead_ms = float(self.settings.get("clock_lead_ms", 0) or 0)
 
         normalized_proxy = normalize_proxy_url(account_config.get("proxy"))
         platform = account_config.get("platform", "tdesktop")
@@ -403,7 +400,7 @@ class AccountWorker:
         if safety.get("games_off"):
             msg_lines.append("• <b>Games Shadow-Ban (<code>S.gamesOff</code>)</b>: Games tab silently disabled.")
         msg_lines.append(
-            "\n🛡️ <i>Games automation (Tower/Clock) is blocked for this account. "
+            "\n🛡️ <i>Games automation (Time Tower) is blocked for this account. "
             "Keep all game bots OFF and open the app manually if you need to review the notice.</i>"
         )
         sent = await self.notifier.send_message("\n".join(msg_lines))
@@ -1484,35 +1481,8 @@ class AccountWorker:
                 except MyAgeAPIError as e:
                     log.warning(f"[{self.name}] Time Tower error: {e}")
 
-        # 4. Stop the Clock (Optional — blocked automatically if safety flag active)
-        ran_clock = False
-        if self.auto_clock:
-            if safety_state:
-                log.warning(f"[{self.name}] 🛡️ Skipping Stop the Clock because account safety flag is active.")
-            else:
-                ran_clock = True
-                try:
-                    from core.clock_player import ClockPlayer, config_from_settings
-
-                    ccfg = config_from_settings(self.settings)
-                    ccfg.lead_ms = self._clock_lead_ms
-                    player = ClockPlayer(self.api, self.name, ccfg, daily_loss=self._clock_daily_loss)
-                    cs = await player.play()
-                    self._clock_lead_ms = cs.lead_ms
-                    if cs.games or cs.skipped:
-                        log.info(
-                            f"[{self.name}] 🕒 Stop the Clock: {cs.games} game(s), {cs.wins} won, "
-                            f"{cs.misses} missed, +{cs.age_won:,} $AGE, -{cs.points_burned:,} pts"
-                            + (f" · {cs.skipped}" if cs.skipped else "")
-                        )
-                    stats["clock_games"] = cs.games
-                except MyAgeAPIError as e:
-                    log.warning(f"[{self.name}] Stop the Clock error: {e}")
-                except Exception as e:  # never let a mini-game break the routine cycle
-                    log.warning(f"[{self.name}] Stop the Clock failed: {e}")
-
         # Final state refresh only when an action changed state (avoids redundant /session calls)
-        had_activity = ran_tower or ran_clock or stats.get("wallet_connected") or any(
+        had_activity = ran_tower or stats.get("wallet_connected") or any(
             stats[k] > 0
             for k in (
                 "daily_reward",

@@ -52,7 +52,6 @@ from core.utils import (
     init_data_age_seconds,
     is_in_cooldown,
     load_env_file,
-    load_mtproto_proxy_pool,
     load_proxy_pool,
     merge_config_defaults,
     normalize_phone,
